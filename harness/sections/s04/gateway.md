@@ -16,7 +16,9 @@ printf '%s\n' "$EXERCISE_DIR" "$AWS_REGION" "$READER_FUNCTION_URL" "$REQUEST_ID"
 jq '.paths' openapi.json
 ```
 
-次の関数は、この端末で使う本人確認と共通引数をまとめたものです。アカウントと呼び出し元が先ほど指定した値に一致し、既存の同名リソースがないか確認します。
+<a id="gateway-functions"></a>
+
+次のブロックで、本人確認とGateway操作の関数を定義します。**片付けのために端末を開き直した方はこのブロックだけ実行し、[再接続の手順](#gateway-reconnect)へ戻ります。**
 
 ```bash
 umask 077
@@ -24,15 +26,26 @@ export STATE_FILE="$EXERCISE_DIR/.s04-498-gateway-state.json"
 s04_identity() {
   local who
   [[ "$PWD" == "$EXERCISE_DIR" && "$AWS_REGION" == ap-northeast-1 ]] || return 1
+  [[ "$STATE_FILE" == "$EXERCISE_DIR/.s04-498-gateway-state.json" && ! -L "$STATE_FILE" && ! -e "$STATE_FILE.tmp" ]] || return 1
   who=$(aws sts get-caller-identity --region "$AWS_REGION" --output json) || return 1
   jq -e --arg a "$EXPECTED_ACCOUNT" --arg c "$EXPECTED_CALLER_ARN" \
     '.Account == $a and .Arn == $c' <<<"$who" >/dev/null
 }
 s04_gateway() {
   s04_identity || { echo '作業場所・リージョン・認証先を確認してください' >&2; return 1; }
+  case "$1" in
+    add-a-policy|set-mode|cleanup)
+      set -- "$@" --expected-gateway-id "$S04_EXPECTED_GATEWAY_ID" \
+        --expected-policy-engine-id "$S04_EXPECTED_POLICY_ENGINE_ID" ;;
+  esac
   python gateway_lab.py "$@" --expected-account "$EXPECTED_ACCOUNT" \
     --expected-caller-arn "$EXPECTED_CALLER_ARN" --region "$AWS_REGION"
 }
+```
+
+初回の作成前に、指定したアカウントと呼び出し元で同名のリソースがないか確認します。
+
+```bash
 s04_gateway preflight --reader-function-url "$READER_FUNCTION_URL"
 ```
 
@@ -44,13 +57,22 @@ s04_gateway preflight --reader-function-url "$READER_FUNCTION_URL"
 s04_gateway deploy --reader-function-url "$READER_FUNCTION_URL"
 ```
 
-関連付けで `ValidationException` が出たら `deploy` を繰り返さず、[末尾の再開条件](#gateway-resume)を確認してください。
+初回の関連付け前に、ロールの変更が反映される時間を取るため30秒待ちます。関連付けで `ValidationException` が出たら `deploy` を繰り返さず、[末尾の再開条件](#gateway-resume)を確認してください。
 
 <a id="gateway-readback"></a>
 
 ### 登録後の接続先を確認する
 
-`gatewayArn`、`targetId`、`callerRoleArns` が表示されたら、今回の作成記録から接続先とロールを取り出します。手入力で補わないでください。
+`targetId`、`callerRoleArns` を含む作成完了の表示から、`gatewayId` と `policyEngineId` をそれぞれ手元に控え、次の空欄に入れます。ARNとは別の値です。`gatewayArn` も照合用に控えてください。
+
+```bash
+S04_EXPECTED_GATEWAY_ID=''
+S04_EXPECTED_POLICY_ENGINE_ID=''
+```
+
+<a id="gateway-check-functions"></a>
+
+次のブロックで、作成記録と実際の接続先を照合する関数を定義します。**再接続の方はこのブロックだけ実行し、[再接続の手順](#gateway-reconnect)へ戻ります。**
 
 ```bash
 s04_load_gateway() {
@@ -70,9 +92,12 @@ s04_control() {
 s04_check_gateway() {
   local gateway engine target role name
   s04_identity && s04_load_gateway || return 1
+  [[ -n "$GATEWAY_ID" && "$GATEWAY_ID" == "$S04_EXPECTED_GATEWAY_ID" &&
+     -n "$POLICY_ENGINE_ID" && "$POLICY_ENGINE_ID" == "$S04_EXPECTED_POLICY_ENGINE_ID" ]] || return 1
   jq -e --arg a "$EXPECTED_ACCOUNT" --arg c "$EXPECTED_CALLER_ARN" \
     --arg r "$AWS_REGION" --arg u "${READER_FUNCTION_URL%/}" \
-    '.account == $a and .sourceCallerArn == $c and .region == $r and .readerUrl == $u' \
+    '.account == $a and .sourceCallerArn == $c and .region == $r and .readerUrl == $u and
+     .readyForToolsList == true and .cleanupStarted == null and .gatewayAttachment.verified == true' \
     "$STATE_FILE" >/dev/null || return 1
   gateway=$(s04_control get-gateway --gateway-identifier "$GATEWAY_ID") || return 1
   engine=$(s04_control get-policy-engine --policy-engine-id "$POLICY_ENGINE_ID") || return 1
@@ -96,10 +121,15 @@ s04_check_gateway() {
   done
   jq '{gatewayId,status,policyEngineConfiguration}' <<<"$gateway"
 }
+```
+
+登録直後は次のコマンドで確認します。
+
+```bash
 s04_check_gateway LOG_ONLY && echo 'Gateway・ターゲット・Policy Engine・ロールを照合しました'
 ```
 
-作成時のIDとARNは手元に控えてください。最後の照合メッセージと `READY`、`LOG_ONLY` を確認します。何も表示されなかった場合も先に進まず、作成記録とAWSの状態を確認します。
+最後の照合メッセージと `READY`、`LOG_ONLY` を確認します。何も表示されなかった場合も先に進まず、作成記録とAWSの状態を確認します。ここで終了する方は、Caller Aの許可を追加せずに[手順6](#gateway-cleanup)へ進みます。
 
 ## 2. ツール名を確認し、Caller Aだけに許可を追加する
 
@@ -114,6 +144,8 @@ s04_check_gateway LOG_ONLY && (
 ```
 
 `roleArn` はCaller A、`callerArn` は同じアカウントの `assumed-role/s04-498-caller-a/…` です。`tools` が1件で、名前は `s04-498-reader___read_request_log`、`inputSchema` の必須引数が `request_id`（文字列）、`start_time_ms` と `end_time_ms`（整数）であることを確認してください。
+
+**第16講だけで終える方は次の枠を実行せず、[手順6](#gateway-cleanup)へ進みます。** Caller A の許可はまだ作成していません。
 
 ```bash
 TOOL_NAME=$(jq -ers '.[-1].tools | select(length == 1) | .[0].name |
@@ -256,6 +288,47 @@ s04_decisions
 
 4回の結果を記録したら、Gatewayは `ENFORCE` のまま、同じ端末で[Harnessの手順](harness.md)に進みます。最後の直接呼び出しとは別のUTC分を使ってください。Harnessの後片付けを済ませてから下に戻ります。Harnessを一度も作成せずに終える場合は、そのまま次へ進めます。
 
+<a id="gateway-reconnect"></a>
+
+### 端末を開き直して片付ける場合だけ
+
+登録後の照合など、直前の操作が正常に終わったところから片付ける手順です。作成・変更・削除の途中や結果不明の場合には使えません。[元の端末とスタックの確認](student-guide.md#stack-reconnect)を終え、元の作業フォルダーに戻ったら、次の順に進めます。
+
+1. [本人確認とGateway操作の関数](#gateway-functions)のブロックだけを実行してここに戻ります。
+2. [接続先を照合する関数](#gateway-check-functions)のブロックだけを実行してここに戻ります。`preflight` や `deploy`、モードの変更、ツールの呼び出しは行いません。
+3. 作成完了時に控えた2つのIDを次の空欄に入れます。状態ファイルや現在の一覧から転記しないでください。
+
+```bash
+S04_EXPECTED_GATEWAY_ID=''
+S04_EXPECTED_POLICY_ENGINE_ID=''
+```
+
+保存されたモードとツール名を読み、現在の接続先を確認します。
+
+```bash
+s04_reconnect_gateway() {
+  local mode
+  mode=$(jq -er '.gatewayAttachment.mode | select(. == "LOG_ONLY" or . == "ENFORCE")' "$STATE_FILE") || return 1
+  s04_check_gateway "$mode" || return 1
+  if jq -e '.policies == []' "$STATE_FILE" >/dev/null; then
+    [[ "$mode" == LOG_ONLY && ! -e harness-state.json ]] || return 1
+    echo 'Caller Aの許可は記録なし'
+  else
+    TOOL_NAME=$(jq -er '.policies | select(length == 1) | .[0].toolName |
+      select(. == "s04-498-reader___read_request_log")' "$STATE_FILE") || return 1
+    export TOOL_NAME TOOL_SELECTOR="@gw/$TOOL_NAME"
+    printf 'Caller Aの許可あり　%s\n' "$TOOL_NAME"
+  fi
+  printf '照合完了　%s\n' "$GATEWAY_ARN"
+}
+s04_reconnect_gateway
+```
+
+「照合完了」と作成時のGateway ARN、終了時と同じモード、許可の有無を確認します。表示がない場合、記憶と記録が違う場合は停止します。
+
+- Harnessを作成し、専用ログの片付けまで終えていない方は `ENFORCE`、許可あり、`harness-state.json` がそろったら[Harnessの片付け](harness.md#harness-cleanup)へ進みます。Harness本体とロールの削除後も、状態ファイルに `role-absent` と記録されていたら、手順5で変数を復元してから手順6で専用ログを確認してください。
+- Harnessを作成していない方、または専用ログを含めて削除を確認済みの方は、`harness-state.json` がないことを確認して手順6へ進みます。
+
 <a id="gateway-cleanup"></a>
 
 ## 6. Gatewayを片付ける
@@ -263,10 +336,17 @@ s04_decisions
 Harnessの作成を始めた場合は、Harness用の許可や実行ロールなどの削除確認が先です。削除結果が不明なまま先へ進まないでください。今いるのが今回の作業フォルダーで、作成時の状態ファイルが残っていることを確認します。通常の手順を終えた場合は、次の表示を作成時の控えと照合してください。
 
 ```bash
-s04_identity && jq '{gatewayId,gatewayArn,targetId,policyEngineId,policies,roles}' "$STATE_FILE"
+s04_identity && test ! -e harness-state.json &&
+  s04_check_gateway "$(jq -er '.gatewayAttachment.mode' "$STATE_FILE")" &&
+  jq '{gatewayId,gatewayArn,targetId,policyEngineId,policies,roles}' "$STATE_FILE"
 ```
 
-対象は今回の `s04-498-gateway` とReaderターゲット、`s04_498_policy` とCaller Aの許可、Gateway実行ロールとCaller A・Bの計3ロールです。追加した別の許可や不明な対象が残っていれば停止します。作成時のID・ARNが一致した場合だけ、次のコマンドを1回実行します。
+対象は今回の `s04-498-gateway` とReaderターゲット、`s04_498_policy`、Gateway実行ロールとCaller A・Bの計3ロールです。
+
+- Caller Aの許可をまだ作っていなければ `policies` は `[]` です。**許可は追加せず**、そのまま片付けます。
+- 作成済みなら `policies` はCaller Aの許可1件です。この許可も一緒に削除します。
+
+一覧が表示されない、別の許可がある、控えたID・ARNと違う場合は停止します。一致した場合だけ、次のコマンドを1回実行します。3ロールのID、権限の名前と内容も削除前に照合します。
 
 ```bash
 s04_gateway cleanup

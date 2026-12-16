@@ -4,6 +4,8 @@
 
 **第16・17・19講は同じ実習環境を使います。** どの講義から開いた方も、初めてならこのページの「教材を取得する」から始めてください。第18講のOAuthの実演は、ここで作る環境を使いません。
 
+前回の作業を片付ける方は、教材を取得し直さず、作成時に控えた版の[中断したときの手順](student-guide.md#interrupted)を使います。
+
 ## 教材を取得する
 
 [準備する環境と料金](student-guide.md)を読み、東京リージョンを使える演習用のAWSアカウントと、Gitが使えるLinuxのBashを用意します。前の章の仮想環境を引き継がず、ここで新しい端末を開きます。準備手順の「新しい端末」はこの端末です。以下の教材取得ではAWSリソースは作成しません。
@@ -51,6 +53,6 @@ s04_materials || printf '%s\n' '取得できませんでした。URL、作業場
 
 ## 終了するとき
 
-Harnessを作成した方は[Harnessの手順5・6](harness.md)で本体と専用ログを片付けます。手順1〜4は繰り返しません。その後、[Gatewayとポリシー](gateway.md#gateway-cleanup)、[Readerと注文アプリ](student-guide.md#stack-cleanup)の順に片付けます。削除の確認が終わるまで作成時のIDや状態ファイルを保管してください。[途中で止まった場合](student-guide.md#interrupted)は、作成を繰り返さずに残っているものを確かめます。
+第16講でツールの一覧まで確認して終える場合は、許可を追加せず、[Gatewayの片付け](gateway.md#gateway-cleanup)から始めます。Harnessを作成した方は[Harnessの手順5・6](harness.md#harness-cleanup)で本体と専用ログを片付けます。手順1〜4は繰り返しません。その後、[Gatewayとポリシー](gateway.md#gateway-cleanup)、[Readerと注文アプリ](student-guide.md#stack-cleanup)の順に片付けます。削除の確認が終わるまで作成時のIDや状態ファイルを保管してください。[途中で止まった場合](student-guide.md#interrupted)は、作成を繰り返さずに残っているものを確かめます。
 
 [章一覧に戻る](../../../README.md)

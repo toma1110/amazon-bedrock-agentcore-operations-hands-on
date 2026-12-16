@@ -27,7 +27,7 @@ python harness_lifecycle.py preflight "${H_ARGS[@]}"
 
 ## 2. 実行ロールとHarnessを作る
 
-ここからは AWS 上にリソースを作ります。Harness の稼働、モデル利用、ログなどに料金がかかります。以下を1回実行します。
+ここからは AWS 上にリソースを作ります。Harness の稼働、モデル利用、ログなどに料金がかかります。以下を1回実行します。実行ロールの設定が反映されるよう、Harness の初回作成前に30秒待ちます。
 
 ```bash
 python harness_lifecycle.py create "${H_ARGS[@]}" || printf '終了コード %s\n' "$?"
@@ -44,7 +44,7 @@ python harness_lifecycle.py create "${H_ARGS[@]}" || printf '終了コード %s\
 
 ### 作成したHarnessと管理Runtimeを確認する
 
-Harness が管理する Runtime の ID を取得します。後片付けで状態ファイルが消えるため、**表示される ID とロググループ名をこの実習専用の手元のメモに控えてください**。
+Harness が管理する Runtime の ID を取得します。後片付けで元の作業を見分けるため、**表示される ID とロググループ名をこの実習専用の手元のメモに控えてください**。
 
 ```bash
 h_control() {
@@ -56,11 +56,12 @@ H_ROLE=$(jq -er '.role_name' harness-state.json)
 H_INFO=$(h_control get-harness --harness-id "$H_ID")
 H_RUNTIME=$(jq -er '.harness.environment.agentCoreRuntimeEnvironment.agentRuntimeId' <<<"$H_INFO")
 H_LOG="/aws/bedrock-agentcore/runtimes/${H_RUNTIME}-DEFAULT"
+jq -e --arg id "$H_RUNTIME" '.managed_runtime_id == $id' harness-state.json
 printf '%s\n' "$H_ID" "$H_RUNTIME" "$H_LOG"
 h_control get-agent-runtime --agent-runtime-id "$H_RUNTIME" | jq '{agentRuntimeId,status}'
 ```
 
-Runtime の ID が一致し、状態が `READY` になってから続けます。準備中なら最後の読み取りだけで状態を確認します。
+`true` が表示され、Runtime の ID が一致し、状態が `READY` になってから続けます。準備中なら最後の読み取りだけで状態を確認します。
 
 ## 3. Harnessの実行ロールにツールの使用を許可する
 
@@ -82,23 +83,30 @@ if (identity["Account"] != os.environ["EXPECTED_ACCOUNT"] or
     state["gateway_arn"] != os.environ["GATEWAY_ARN"] or
     state["policy_engine_id"] != os.environ["POLICY_ENGINE_ID"] or
     state["allowed_tool"] != os.environ["H_TOOL"] or state["model_id"] != os.environ["H_MODEL"] or
+    state.get("cleanup_started") or state.get("cedar_create_submitted") or
+    not state.get("submitted_ms") or state.get("runtime_binding") != lab.runtime_binding(state) or
     state["role_name"] != lab.ROLE or state["cedar_policy"] or not state["harness_readback_verified"]):
     raise SystemExit("保存済みの対象と今回の設定を確認してください")
 lab.verify_recorded_gateway(control, state)
 lab.verify_owned_role_for_resume(clients["iam"], state)
 h = control.get_harness(harnessId=state["harness_id"])["harness"]
 lab.verify_harness_readback(h, lab.harness_request(state), state["harness_id"], state["harness_arn"])
+lab.remember_runtime(state, h)
 if h["status"] != "READY":
     raise SystemExit("Harness が READY ではありません")
 engine = state["policy_engine_id"]
 pages = control.get_paginator("list_policies").paginate(policyEngineId=engine)
 if any(p["name"] == lab.CEDAR_POLICY_NAME for page in pages for p in page["policies"]):
     raise SystemExit("同名のポリシーがあります")
+state["cedar_create_submitted"] = True
+lab.save(state)
 result = control.create_policy(
     policyEngineId=engine, name=lab.CEDAR_POLICY_NAME,
     definition={"cedar": {"statement": lab.cedar_statement(state)}},
     validationMode="FAIL_ON_ANY_FINDINGS", enforcementMode="ACTIVE", clientToken=str(uuid.uuid4()))
 pid = result["policyId"]
+state["cedar_created_id"] = pid
+lab.save(state)
 print("作成したポリシーのID", pid, flush=True)
 control.get_waiter("policy_active").wait(policyEngineId=engine, policyId=pid)
 print("ACTIVE")
@@ -172,19 +180,49 @@ jq -s 'map(select(has("arguments"))) + [.[-1]]' enforce-a.json
 
 許可が1回なら `AllowDecisions` の `Sum` は1です。値が届いていなければ、時間を置いてこの読み取りだけを行います。空の配列を0件と断定せず、ツールの実行記録と分けて控えます。
 
+<a id="harness-cleanup"></a>
+
 ## 5. 許可、Harness、実行ロールを順に片付ける
 
-ここでは Gateway や Caller A 用の許可を残します。手順2で控えた Runtime の ID とロググループ名、手順3で控えたポリシー ID を照合します。
+ここでは Gateway や Caller A 用の許可を残します。**端末を開き直した場合**は、先に[新しい端末から片付ける手順](student-guide.md#stack-reconnect)で元の作業フォルダー、認証先、Gateway の変数と関数を復元します。手順2の管理 Runtime の確認後で許可をまだ作っていない場合、手順3で `recorded` が `true` になった後、手順4の完了後のいずれかから片付けられます。作成・呼び出しはやり直しません。作成や削除の応答が分からない場合、記録が欠けている場合は止めます。
+
+同じ端末を使い続けている場合も、次の読み取りで確認してください。
 
 ```bash
-printf '%s\n' "$H_POLICY" "$H_ID" "$H_RUNTIME" "$H_LOG" "$H_ROLE"
-jq '{harness_id,role_name,policy:.cedar_policy.policy_id}' harness-state.json
+h_control() {
+  aws bedrock-agentcore-control "$@" --region ap-northeast-1 --output json --no-cli-pager
+}
+h_restore() {
+  H_CLEANUP_ARGS=()
+  s04_identity || return 1
+  test "$PWD" = "${EXERCISE_DIR:?}" && test -s "${STATE_FILE:?}" || return 1
+  H_MODEL=qwen.qwen3-coder-480b-a35b-v1:0
+  H_TOOL="@gw/${TOOL_NAME:?}"
+  jq -e --arg g "${GATEWAY_ID:?}" --arg a "${GATEWAY_ARN:?}" --arg p "${POLICY_ENGINE_ID:?}" \
+    '.gateway_id == $g and .gateway_arn == $a and .policy_engine_id == $p and
+     .harness_readback_verified == true and
+     (.cedar_create_submitted != true or .cedar_policy.policy_id != null or .cedar_delete_submitted == true)' \
+    harness-state.json >/dev/null || return 1
+  H_ID=$(jq -er '.harness_id' harness-state.json) || return 1
+  H_ROLE=$(jq -er '.role_name' harness-state.json) || return 1
+  H_RUNTIME=$(jq -er '.managed_runtime_id' harness-state.json) || return 1
+  H_POLICY=$(jq -r '.cedar_created_id // ""' harness-state.json) || return 1
+  H_LOG="/aws/bedrock-agentcore/runtimes/${H_RUNTIME}-DEFAULT"
+  H_CLEANUP_ARGS=(--expected-account "$EXPECTED_ACCOUNT" --expected-caller-arn "$EXPECTED_CALLER_ARN"
+      --tool-selector "$H_TOOL" --model-id "$H_MODEL" --gateway-id "$GATEWAY_ID"
+      --policy-engine-id "$POLICY_ENGINE_ID" --runtime-id "$H_RUNTIME")
+  printf '許可=%s\nHarness=%s\nRuntime=%s\nログ=%s\nロール=%s\n' "$H_POLICY" "$H_ID" "$H_RUNTIME" "$H_LOG" "$H_ROLE"
+  jq '{phase,cedar_delete_submitted,harness_delete_submitted,role_policy_delete_submitted,role_delete_submitted}' harness-state.json
+}
+h_restore || echo '復元できません。操作を止めてください'
 ```
 
-**下の片付けコマンドは一段階ずつ止まります。** 表の上から順に、表示と不在の確認結果が両方そろった場合にだけ、同じ片付けコマンドをもう一度実行して次へ進みます。表の読み取りでは不在を示すエラーが出ます。端末で `set -e` が有効なら、この段階だけ `set +e` にして一つずつ表示を確認し、表の最後まで終えたら `set -e` に戻してください。最初の4段階は削除の送信後に終了コード2で止まるため、ここでは表示を確認できるようにしています。
+手順2の控えと照合し、許可を作成した場合は手順3の ID も照合します。**不一致や復元エラーがあれば進みません。** 許可を作っていない場合だけ `許可=` が空欄になり、表の2行目から始まります。既に削除を送信した段階（`..._delete_submitted` が `true`）では、最後に送信した行の読み取りから続けます。`phase` が `role-absent` なら手順6へ進みます。
+
+**下の片付けコマンドは一段階ずつ止まります。** 表の上から順に、表示と不在の確認結果が両方そろった場合にだけ、同じ片付けコマンドをもう一度実行して次へ進みます。表の読み取りでは不在を示すエラーが出ます。端末で `set -e` が有効なら、この段階だけ `set +e` にして一つずつ表示を確認し、表の最後まで終えたら `set -e` に戻してください。削除の各段階は削除の送信後に終了コード2で止まるため、ここでは表示を確認できるようにしています。
 
 ```bash
-python harness_lifecycle.py cleanup "${H_ARGS[@]}" || printf '終了コード %s\n' "$?"
+python harness_lifecycle.py cleanup "${H_CLEANUP_ARGS[@]}" || printf '終了コード %s\n' "$?"
 ```
 
 | 表示の先頭 | その段階で行う読み取り | 次に進める結果 |
@@ -193,50 +231,70 @@ python harness_lifecycle.py cleanup "${H_ARGS[@]}" || printf '終了コード %s
 | `DeleteHarness submitted once` | `h_control get-harness --harness-id "$H_ID"` と `h_control get-agent-runtime --agent-runtime-id "$H_RUNTIME"` を別々に実行 | **両方**が `ResourceNotFoundException` |
 | `Inline role policy delete submitted once` | `aws iam list-role-policies --role-name "$H_ROLE" --output json` | `PolicyNames` が空の配列 |
 | `Role delete submitted once` | `aws iam get-role --role-name "$H_ROLE"` | `NoSuchEntity` |
-| `Owned Harness, Cedar permit, and execution role are absent` | `test ! -e harness-state.json && echo '状態ファイル削除済み'` | 削除済みと表示。片付けコマンドはここで終了 |
+| `Owned Harness, Cedar permit, and execution role are absent` | `jq -r '.phase' harness-state.json` | `role-absent` と表示。状態ファイルを残し手順6へ |
 
 削除中は少し待ち、表の読み取りだけを行います。まだ対象があるときや、権限エラーなど表と違う結果が出たときは次の削除へ進みません。
 
 ## 6. このRuntimeのログを確認し、Gatewayの手順へ戻る
 
-ロググループは別に確認します。最初に、作成時と同じ認証先であること、ログ名が手順2の控えと一致することを確認します。
+元の Runtime のログだけを確認します。手順5で復元した ID とログ名を手元の控えに照らし、次の一覧を見ます。
 
 ```bash
-aws sts get-caller-identity --query '[Account,Arn]' --output json
 h_groups() {
   aws logs describe-log-groups --region ap-northeast-1 \
-    --log-group-name-prefix "${H_LOG:?}" --output json --no-cli-pager
+    --log-group-name-prefix "/aws/bedrock-agentcore/runtimes/${H_RUNTIME:?}-" --output json --no-cli-pager
 }
-h_groups | jq '[.logGroups[] | {logGroupName,creationTime}]'
+s04_identity && h_groups | jq '[.logGroups[] | {logGroupName,creationTime}]'
 ```
 
-`h_groups` が正常に完了し、一覧が空の場合は削除不要です。ロググループが1件なら、名前の完全一致と作成時刻を確認します。その中に複数のログストリームがある場合もあります。`invoke_started` の `runtimeSessionId` と対応するストリームを探してください。
+**正常に `[]` と表示された場合**はログの削除は不要です。次のコマンドで不在を再確認して状態ファイルを片付け、下の「最後の確認」に進みます。
 
 ```bash
-jq -r 'select(.event == "invoke_started") | .runtimeSessionId' harness-events.jsonl
+python harness_lifecycle.py cleanup-logs "${H_CLEANUP_ARGS[@]}"
+```
+
+**手順2と同じ名前の1件だけがある場合**は、作成時刻 `creationTime`（ミリ秒）を控え、次の枠でストリーム名を確認します。
+
+```bash
+if [[ -f harness-events.jsonl ]]; then
+  jq -r 'select(.event == "invoke_started") | .runtimeSessionId' harness-events.jsonl
+fi
 aws logs describe-log-streams --region ap-northeast-1 --log-group-name "$H_LOG" \
   --query 'logStreams[].logStreamName' --output json
 ```
 
-**今回の専用ロググループと確認できた1件だけ**を削除します。セッションIDを照合できない、別の実習の記録が含まれる、ロググループが複数件ある、所有が分からない場合は止めてください。次の処理は直前に対象を再確認します。
+呼び出しの前にも、ビルドの記録 `build-logs-〈UUID〉`（最大1件）や `otel-rt-logs`、`spans` が作られることがあります。この3種類以外に表示された名前を、次の表と照らし合わせてください。
+
+| どこまで進めたか | 片付けられる状態 |
+| --- | --- |
+| 手順4で呼び出した | `runtime-logs-` に今回のセッションIDを続けた名前が1件だけあり、上の枠に表示されたIDと一致する |
+| 手順4の呼び出しを一度も始めていない | 実行時のストリームも `harness-events.jsonl` もない |
+
+別のセッションや不明なストリームがある、グループが複数ある、呼び出し結果や記録が不明など、表に当てはまらない場合は削除せずに止めます。確認できたら先ほどの `creationTime` を整数で入力します。
 
 ```bash
-(
-  set -euo pipefail
-  identity=$(aws sts get-caller-identity --output json)
-  jq -e --arg a "$EXPECTED_ACCOUNT" --arg c "$EXPECTED_CALLER_ARN" \
-    '.Account == $a and .Arn == $c' <<<"$identity" >/dev/null
-  test "$H_LOG" = "/aws/bedrock-agentcore/runtimes/${H_RUNTIME:?}-DEFAULT"
-  h_groups | jq -e --arg g "$H_LOG" \
-    '(.logGroups | length) == 1 and .logGroups[0].logGroupName == $g' >/dev/null
-  AWS_MAX_ATTEMPTS=1 aws logs delete-log-group --region ap-northeast-1 --log-group-name "$H_LOG"
-)
+read -r -p '今回のログの creationTime: ' H_LOG_CREATED
 ```
 
-削除後は次の読み取りで `[]` を確認します。結果が分からないときは削除を再送しません。
+該当する枠を**どちらか1回だけ**実行します。削除の前後に一覧を再確認します。結果が不明な場合は再送しません。
+
+**手順4で呼び出した方**
+
+```bash
+python harness_lifecycle.py cleanup-logs "${H_CLEANUP_ARGS[@]}" --log-created-ms "$H_LOG_CREATED"
+```
+
+**一度も呼び出しを始めていない方**（手順4のエラー時には使えません）
+
+```bash
+python harness_lifecycle.py cleanup-logs "${H_CLEANUP_ARGS[@]}" --log-created-ms "$H_LOG_CREATED" --no-invocation
+```
+
+**最後の確認**。`Verified no Runtime-specific log group remains` が表示され、次の2つが `[]` と `状態ファイル削除済み` になることを確かめます。
 
 ```bash
 h_groups | jq '.logGroups'
+test ! -e harness-state.json && echo '状態ファイル削除済み'
 ```
 
 管理 Runtime とログを含めて片付けが済んだら、同じ端末のまま [Gatewayの後片付け](gateway.md#gateway-cleanup) に戻ってください。アプリと Reader の作成時に控えた2つの StackId は最後まで保管します。

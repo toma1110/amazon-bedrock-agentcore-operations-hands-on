@@ -48,6 +48,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--reader-function-url", help="Exact AWS_IAM Function URL from the reader stack output")
     parser.add_argument("--tool-name", help="Exact action name returned by Gateway tools/list")
     parser.add_argument("--mode", choices=("LOG_ONLY", "ENFORCE"))
+    parser.add_argument("--expected-gateway-id", help="Gateway ID recorded when setup finished")
+    parser.add_argument("--expected-policy-engine-id", help="Policy Engine ID recorded when setup finished")
     parser.add_argument("--expected-gateway-role-id", help="Exact observed RoleId required only for guarded resume-deploy")
     args = parser.parse_args()
     if args.command == "resume-deploy":
@@ -224,6 +226,12 @@ def gateway_role_policy_document(region: str, account: str, engine_arn: str | No
     return policy
 
 
+def caller_policy_document(gateway_arn: str) -> dict:
+    return {"Version": "2012-10-17", "Statement": [{
+        "Effect": "Allow", "Action": "bedrock-agentcore:InvokeGateway", "Resource": gateway_arn
+    }]}
+
+
 def gateway_role_trust_document(account: str, gateway_arn: str,
                                 engine_arn: str | None = None) -> dict:
     source_arns = [gateway_arn]
@@ -344,6 +352,8 @@ def deploy(args, session, who: dict, state_path: Path) -> None:
         raise RuntimeError("Gateway role inline policy readback does not match the four exact scoped grants")
     state["gatewayPolicyPermissionsScoped"] = True
     write_state(state_path, state)
+    # Allow time for the newly scoped IAM permissions to propagate before the first attachment.
+    time.sleep(30)
     update_gateway_mode(control, state, "LOG_ONLY", state_path, allow_unattached=True)
 
     finish_gateway_setup(args, session, state, state_path)
@@ -399,14 +409,12 @@ def finish_gateway_setup(args, session, state: dict, state_path: Path) -> None:
         "Effect": "Allow", "Principal": {"AWS": f"arn:aws:iam::{account}:root"}, "Action": "sts:AssumeRole",
         "Condition": {"StringEquals": {"aws:PrincipalArn": principal}},
     }]}
-    caller_policy = {"Version": "2012-10-17", "Statement": [{
-        "Effect": "Allow", "Action": "bedrock-agentcore:InvokeGateway", "Resource": state["gatewayArn"]
-    }]}
+    caller_policy = caller_policy_document(state["gatewayArn"])
     create_role(iam, CALLER_A_ROLE, trust, CALLER_POLICY, caller_policy, state, state_path)
     create_role(iam, CALLER_B_ROLE, trust, CALLER_POLICY, caller_policy, state, state_path)
     state["readyForToolsList"] = True
     write_state(state_path, state)
-    print(json.dumps({"stateFile": str(state_path), "gatewayArn": state["gatewayArn"],
+    print(json.dumps({"stateFile": str(state_path), "gatewayId": state["gatewayId"], "gatewayArn": state["gatewayArn"],
                       "gatewayUrl": state["gatewayUrl"], "policyEngineId": state["policyEngineId"],
                       "targetId": target["targetId"], "callerRoleArns": [state["roles"][CALLER_A_ROLE]["arn"], state["roles"][CALLER_B_ROLE]["arn"]],
                       "mode": "LOG_ONLY", "next": "Discover and record the exact read_request_log tool name, then run add-a-policy."}, indent=2))
@@ -420,6 +428,14 @@ def load_state(args, expected_caller_arn: str) -> dict:
         raise SystemExit("State file Issue/account/region does not match this command")
     if state.get("sourceCallerArn") != expected_caller_arn:
         raise SystemExit("State file source caller ARN does not match --expected-caller-arn")
+    if state.get("cleanupStarted"):
+        raise SystemExit("Cleanup already started. Reconcile the remaining resources read-only.")
+    if args.command in {"add-a-policy", "set-mode", "cleanup"}:
+        if (not args.expected_gateway_id or args.expected_gateway_id != state.get("gatewayId")
+                or not args.expected_policy_engine_id or args.expected_policy_engine_id != state.get("policyEngineId")):
+            raise SystemExit("Supply the original --expected-gateway-id and --expected-policy-engine-id matching this inventory")
+        if state.get("readyForToolsList") is not True:
+            raise SystemExit("Gateway setup did not finish. Reconcile the inventory read-only.")
     return state
 
 
@@ -545,19 +561,23 @@ def resume_deploy(args, session, state: dict, state_path: Path) -> None:
     finish_gateway_setup(args, session, state, state_path)
 
 
+def caller_a_statement(state: dict, tool: str) -> str:
+    acct = state["account"]
+    principal_id = f"arn:aws:sts::{acct}:assumed-role/{CALLER_A_ROLE}"
+    return (f'permit (principal == AgentCore::IamEntity::"{principal_id}", '
+            f'action == AgentCore::Action::"{tool}", '
+            f'resource == AgentCore::Gateway::"{state["gatewayArn"]}");')
+
+
 def add_policy(args, session, state: dict, state_path: Path) -> None:
     tool = args.tool_name or ""
-    if not re.fullmatch(r"[A-Za-z0-9_-]+___read_request_log", tool):
-        raise SystemExit("Supply the exact tools/list action ending in ___read_request_log")
+    if tool != PREFIX + "reader___read_request_log":
+        raise SystemExit("Supply the s04-498-reader___read_request_log action from tools/list")
     if CALLER_A_ROLE not in state.get("roles", {}) or not state.get("gatewayArn"):
         raise SystemExit("Gateway and caller A role must exist before adding the Cedar policy")
     if state.get("policies"):
         raise SystemExit("A policy is already recorded in this inventory; refusing duplicate policy creation")
-    acct = state["account"]
-    principal_id = f"arn:aws:sts::{acct}:assumed-role/{CALLER_A_ROLE}"
-    statement = (f'permit (principal == AgentCore::IamEntity::"{principal_id}", '
-                 f'action == AgentCore::Action::"{tool}", '
-                 f'resource == AgentCore::Gateway::"{state["gatewayArn"]}");')
+    statement = caller_a_statement(state, tool)
     control = session.client("bedrock-agentcore-control", region_name=args.region)
     result = control.create_policy(
         policyEngineId=state["policyEngineId"],
@@ -670,22 +690,23 @@ def verify_role(name: str, record: dict, role: dict) -> None:
         raise SystemExit(f"Refusing to change {name}: unexpected inline policy in inventory")
 
 
-def delete_role(iam, name: str, record: dict) -> None:
-    if not record:
-        return
-    role = aws_call(lambda: iam.get_role(RoleName=name), {"NoSuchEntity"})
-    if role is None:
-        return
-    verify_role(name, record, role["Role"])
+def check_role_policies(iam, name: str, record: dict, expected: dict | None) -> None:
     inline = iam.list_role_policies(RoleName=name)
     attached = iam.list_attached_role_policies(RoleName=name)
-    policies = inline["PolicyNames"]
     if (inline.get("IsTruncated") or attached.get("IsTruncated") or attached["AttachedPolicies"]
-            or policies not in ([], [record["policyName"]])):
+            or inline["PolicyNames"] != [record["policyName"]]):
         raise SystemExit(f"Refusing to delete {name}: unexpected or incomplete policy inventory")
-    if policies:
-        verify_role(name, record, iam.get_role(RoleName=name)["Role"])
-        iam.delete_role_policy(RoleName=name, PolicyName=record["policyName"])
+    if expected is not None:
+        actual = iam.get_role_policy(RoleName=name, PolicyName=record["policyName"])["PolicyDocument"]
+        if canonical_policy_document(actual) != canonical_policy_document(expected):
+            raise SystemExit(f"Refusing to delete {name}: inline policy document changed")
+
+
+def delete_role(iam, name: str, record: dict, expected: dict | None = None) -> None:
+    verify_role(name, record, iam.get_role(RoleName=name)["Role"])
+    check_role_policies(iam, name, record, expected)
+    verify_role(name, record, iam.get_role(RoleName=name)["Role"])
+    iam.delete_role_policy(RoleName=name, PolicyName=record["policyName"])
     verify_role(name, record, iam.get_role(RoleName=name)["Role"])
     iam.delete_role(RoleName=name)
     if aws_call(lambda: iam.get_role(RoleName=name), {"NoSuchEntity"}) is not None:
@@ -693,10 +714,18 @@ def delete_role(iam, name: str, record: dict) -> None:
 
 
 def cleanup(args, session, state: dict, state_path: Path) -> None:
+    if (state_path.parent / "harness-state.json").exists():
+        raise SystemExit("Confirm Harness cleanup first. Keep harness-state.json.")
+    if (set(state["roles"]) != {GATEWAY_ROLE, CALLER_A_ROLE, CALLER_B_ROLE}
+            or not state.get("targetId") or not state.get("gatewayAttachment", {}).get("verified")
+            or not isinstance(state.get("policies"), list)):
+        raise SystemExit("Incomplete inventory. Check Gateway setup and cleanup records read-only.")
     control = session.client("bedrock-agentcore-control", region_name=args.region)
     iam = session.client("iam")
     gateway_id = state.get("gatewayId")
-    validate_cleanup_inventory(control, iam, state)
+    expected = validate_cleanup_inventory(control, iam, state)
+    state["cleanupStarted"] = True
+    write_state(state_path, state)
     if gateway_id:
         if state.get("targetId"):
             aws_call(lambda: control.delete_gateway_target(gatewayIdentifier=gateway_id, targetId=state["targetId"]),
@@ -711,13 +740,10 @@ def cleanup(args, session, state: dict, state_path: Path) -> None:
                      {"ResourceNotFoundException"})
             control.get_waiter("policy_deleted").wait(policyEngineId=state["policyEngineId"], policyId=policy["policyId"])
         for name in (CALLER_B_ROLE, CALLER_A_ROLE, GATEWAY_ROLE):
-            delete_role(iam, name, state.get("roles", {}).get(name))
+            delete_role(iam, name, state["roles"][name], expected[name])
         aws_call(lambda: control.delete_policy_engine(policyEngineId=state["policyEngineId"]),
                  {"ResourceNotFoundException"})
         control.get_waiter("policy_engine_deleted").wait(policyEngineId=state["policyEngineId"])
-    else:
-        for name in (CALLER_B_ROLE, CALLER_A_ROLE, GATEWAY_ROLE):
-            delete_role(iam, name, state.get("roles", {}).get(name))
 
     if gateway_id:
         wait_absent(lambda: control.get_gateway(gatewayIdentifier=gateway_id), "Gateway final verification")
@@ -738,7 +764,7 @@ def resource_tags(control, arn: str) -> dict:
     return result.get("tags", {})
 
 
-def validate_cleanup_inventory(control, iam, state: dict) -> None:
+def validate_cleanup_inventory(control, iam, state: dict) -> dict:
     allowed_roles = {GATEWAY_ROLE, CALLER_A_ROLE, CALLER_B_ROLE}
     if set(state.get("roles", {})) - allowed_roles:
         raise SystemExit("State inventory contains an unexpected IAM role name")
@@ -760,6 +786,8 @@ def validate_cleanup_inventory(control, iam, state: dict) -> None:
         if not state.get("policyEngineId") or not state.get("policyEngineArn"):
             raise SystemExit("Refusing cleanup: a recorded Gateway must have its recorded exact Policy Engine")
         gateway = aws_call(lambda: control.get_gateway(gatewayIdentifier=state["gatewayId"]), {"ResourceNotFoundException"})
+        if gateway is None or gateway.get("gatewayId") != state["gatewayId"] or gateway.get("status") != "READY":
+            raise SystemExit("Refusing cleanup: recorded Gateway is missing or not READY")
         if gateway is not None:
             if gateway.get("name") != GATEWAY_NAME or gateway.get("gatewayArn") != state.get("gatewayArn"):
                 raise SystemExit("Refusing cleanup: Gateway ID does not resolve to the recorded Issue 498 name and ARN")
@@ -798,11 +826,13 @@ def validate_cleanup_inventory(control, iam, state: dict) -> None:
                 raise SystemExit("Refusing cleanup: unattached Gateway unexpectedly has a target")
             if any(item.get("targetId") != expected_id or item.get("name") != PREFIX + "reader" for item in targets):
                 raise SystemExit("Refusing cleanup: Gateway contains an unrecorded or unexpectedly named target")
-            if expected_id and len(targets) > 1:
-                raise SystemExit("Refusing cleanup: Gateway has more than its one expected reader target")
+            if expected_id and len(targets) != 1:
+                raise SystemExit("Refusing cleanup: Gateway must have its one expected reader target")
 
     if state.get("policyEngineId"):
         engine = aws_call(lambda: control.get_policy_engine(policyEngineId=state["policyEngineId"]), {"ResourceNotFoundException"})
+        if engine is None or engine.get("policyEngineId") != state["policyEngineId"] or engine.get("status") != "ACTIVE":
+            raise SystemExit("Refusing cleanup: recorded Policy Engine is missing or not ACTIVE")
         if engine is not None:
             if engine.get("name") != ENGINE_NAME or engine.get("policyEngineArn") != state.get("policyEngineArn"):
                 raise SystemExit("Refusing cleanup: policy engine ID does not resolve to the recorded Issue 498 name and ARN")
@@ -812,24 +842,39 @@ def validate_cleanup_inventory(control, iam, state: dict) -> None:
         expected_policies = {item["policyId"]: item for item in state.get("policies", [])}
         if any(item.get("policyId") not in expected_policies or item.get("name") != CALLER_A_POLICY_NAME for item in policies):
             raise SystemExit("Refusing cleanup: policy engine contains an unrecorded or unexpectedly named policy")
-        if len(policies) > len(expected_policies):
-            raise SystemExit("Refusing cleanup: policy engine contains an unrecorded policy")
+        if len(policies) != len(expected_policies):
+            raise SystemExit("Refusing cleanup: policy engine inventory changed")
         for policy in state.get("policies", []):
             existing = aws_call(lambda policy=policy: control.get_policy(policyEngineId=state["policyEngineId"], policyId=policy["policyId"]),
                                 {"ResourceNotFoundException"})
-            if existing is not None and (existing.get("name") != CALLER_A_POLICY_NAME
-                                          or existing.get("policyEngineId") != state["policyEngineId"]):
+            if (not existing or existing.get("name") != CALLER_A_POLICY_NAME
+                    or existing.get("policyId") != policy["policyId"]
+                    or existing.get("enforcementMode") != "ACTIVE"
+                    or policy.get("toolName") != PREFIX + "reader___read_request_log"
+                    or existing.get("definition", {}).get("cedar", {}).get("statement") != caller_a_statement(state, policy["toolName"])
+                    or existing.get("policyEngineId") != state["policyEngineId"]
+                    or existing.get("policyArn") != policy["policyArn"]
+                    or existing.get("status") != "ACTIVE"):
                 raise SystemExit("Refusing cleanup: policy ID does not match the recorded Issue 498 policy")
 
+    expected = {}
     for name, record in state.get("roles", {}).items():
         existing = aws_call(lambda name=name: iam.get_role(RoleName=name), {"NoSuchEntity"})
         if existing is None:
-            continue
+            raise SystemExit(f"Refusing cleanup: recorded role {name} is missing")
         verify_role(name, record, existing["Role"])
+        expected[name] = (gateway_role_policy_document(state["region"], state["account"],
+                                                      state["policyEngineArn"], state["gatewayArn"])
+                          if name == GATEWAY_ROLE else caller_policy_document(state["gatewayArn"]))
+        check_role_policies(iam, name, record, expected[name])
+    return expected
 
 
 def main() -> int:
     args = parse_args()
+    if (DEFAULT_STATE.is_symlink() or Path(os.environ.get("STATE_FILE", DEFAULT_STATE)).resolve() != DEFAULT_STATE
+            or DEFAULT_STATE.with_suffix(".json.tmp").exists()):
+        raise SystemExit("Check the original STATE_FILE and working directory before continuing")
     session = boto3.Session(region_name=args.region)
     who = identity(session, args.expected_account, args.expected_caller_arn, args.region)
     print(json.dumps({"account": who["Account"], "callerArn": who["Arn"], "region": args.region}))

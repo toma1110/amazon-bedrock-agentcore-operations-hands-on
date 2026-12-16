@@ -22,6 +22,7 @@
 
 ```bash
 umask 077
+cd -P .
 export REPO_ROOT="$PWD"
 export EXERCISE_DIR="$REPO_ROOT/harness/sections/s04"
 export SAMPLE_APP_DIR="$REPO_ROOT/aws-observability-sample-app"
@@ -44,12 +45,13 @@ s04_check_cli && cd "$EXERCISE_DIR" &&
   source "$REPO_ROOT/.venv-s04/bin/activate" &&
   python -m pip install --no-cache-dir -r requirements.txt &&
   python -m pip check &&
-  echo "準備完了"
+  git rev-parse HEAD &&
+  printf '教材フォルダー %s\n準備完了\n' "$REPO_ROOT"
 ```
 
 CLIの対応状況は入力項目のひな型を表示する機能で調べます。ここではAWSに作成要求を送りません。コマンドが見つからないときは、対応する環境を用意してから始めてください。
 
-「準備完了」が出たら、注文を受ける[サンプルアプリ](https://github.com/toma1110/aws-observability-sample-app/tree/3a3599121537bb83a9b7afd42162a8635aeee59b)を取得します。アプリ付属の `deploy.sh` と `cleanup.sh` は使いません。この章では新しいスタックだけを作り、作成したIDで片付けます。
+「準備完了」の前に表示された40文字の教材の版が、講義の教材リンクの版と一致することを確かめます。**教材の版と教材フォルダーの絶対パスを手元に控えて**から、注文を受ける[サンプルアプリ](https://github.com/toma1110/aws-observability-sample-app/tree/3a3599121537bb83a9b7afd42162a8635aeee59b)を取得します。アプリ付属の `deploy.sh` と `cleanup.sh` は使いません。この章では新しいスタックだけを作り、作成したIDで片付けます。
 
 ```bash
 git clone https://github.com/toma1110/aws-observability-sample-app.git "$SAMPLE_APP_DIR" &&
@@ -63,7 +65,7 @@ git clone https://github.com/toma1110/aws-observability-sample-app.git "$SAMPLE_
 aws sts get-caller-identity --region "$AWS_REGION" --query '[Account,Arn]' --output table
 ```
 
-表示されたアカウント番号と呼び出し元が、事前に選んだ演習用のアカウント・ロール・セッションに一致することを確認します。以下の空欄を、その12桁の番号と表示されたARN全体で埋めます。アクセスキーやトークンは入力しません。
+表示されたアカウント番号と呼び出し元が、事前に選んだ演習用のアカウント・ロール・セッションに一致することを確認します。以下の空欄を、その12桁の番号と表示されたARN全体で埋めます。この2つも再接続のために控えます。アクセスキーやトークンは入力しません。
 
 ```bash
 export EXPECTED_ACCOUNT=''
@@ -86,6 +88,13 @@ python -u provision.py create-app "${actor[@]}" --sample-app-dir "$SAMPLE_APP_DI
 
 ```bash
 export APP_STACK_ID=''
+```
+
+<a id="stack-url-function"></a>
+
+次の枠でURLを照合する関数を定義します。新しい端末で片付ける方は、この枠だけを実行して[再接続の手順](#stack-reconnect)へ戻ります。
+
+```bash
 checked_function_url() {
   local name="$1" saved="$2" key="$3" stack config url
   [[ -n "$saved" ]] || return 1
@@ -95,6 +104,11 @@ checked_function_url() {
   config=$(aws lambda get-function-url-config --function-name "$name") || return 1
   jq -er --arg url "$url" 'select(.AuthType == "AWS_IAM" and .FunctionUrl == $url) | .FunctionUrl' <<<"$config"
 }
+```
+
+アプリの作成直後に、注文を送るURLを確認します。
+
+```bash
 FUNCTION_URL=$(checked_function_url "$APP_STACK" "$APP_STACK_ID" FunctionUrl) &&
   export FUNCTION_URL && echo 'アプリのURLと認証を確認'
 ```
@@ -160,6 +174,7 @@ fi
 
 ```bash
 (
+  test ! -e harness-state.json && test ! -e .s04-498-gateway-state.json || exit 1
   test -n "$APP_STACK_ID" && test -n "$READER_STACK_ID" &&
     test "$APP_STACK_ID" != "$READER_STACK_ID" || exit 1
   python provision.py cleanup-reader --expected-account "$EXPECTED_ACCOUNT" \
@@ -177,13 +192,17 @@ fi
 ## 中断したとき
 
 - 作成の結果が不明、IDを紛失、同名の別IDが表示される、操作がタイムアウトした、という場合は、再送も削除もしません。スタック名から引き直したIDで控えを置き換えないでください。どこまで進んだか、作業日時とエラーの種類を管理者または講師に伝え、残ったリソースの確認を依頼してください。環境固有の情報は伏せます。
-- アプリだけ作ってReader作成前に自分で中止した場合は、アプリの作成完了、作成時のIDと呼び出し元を確認し、ReaderもGatewayも作成していない場合に限り、下のアプリ単独の手順を使います。Readerを作ろうとして失敗した場合には使いません。
-- 別の端末から片付ける場合は、元の教材と状態ファイルを保持し、元の作業フォルダーに戻ります。東京と同じ呼び出し元を確認し、元の仮想環境を有効にし、手元に残した作成時の値だけを使います。以前と違う呼び出し元や作業場所しか用意できない場合は止めてください。
+- 正常に一区切りつけた後で端末を開き直した場合は、アプリだけを作った方も、先に[新しい端末から片付ける](#stack-reconnect)に進みます。
+- 元の端末で、アプリだけ作ってReader作成前に自分で中止した場合は、アプリの作成完了、作成時のIDと呼び出し元を確認し、ReaderもGatewayも作成していない場合に限り、下のアプリ単独の手順を使います。Readerを作ろうとして失敗した場合には使いません。
 
+<a id="app-only"></a>
 **アプリだけを作って中止した場合の専用手順**
 
 ```bash
-test -n "$APP_STACK_ID" &&
+test -n "$APP_STACK_ID" && test -z "$READER_STACK_ID" &&
+  test ! -e harness-state.json && test ! -e .s04-498-gateway-state.json &&
+  python provision.py preflight --expected-account "$EXPECTED_ACCOUNT" \
+    --expected-caller-arn "$EXPECTED_CALLER_ARN" &&
   python provision.py cleanup-app --expected-account "$EXPECTED_ACCOUNT" \
     --expected-caller-arn "$EXPECTED_CALLER_ARN" --expected-stack-id "$APP_STACK_ID" &&
   python provision.py preflight-app --expected-account "$EXPECTED_ACCOUNT" \
@@ -191,3 +210,64 @@ test -n "$APP_STACK_ID" &&
 ```
 
 手順4と同じ表示で不在を確認します。
+
+<a id="stack-reconnect"></a>
+## 新しい端末から片付ける
+
+アプリの作成完了後に、**最後の操作が成功したことを確認してから**端末を閉じた方の手順です。実習を最初からやり直す必要はありません。作成や削除が進行中だった場合、結果が分からない場合や控えがない場合は、上の「中断したとき」に戻ります。
+
+1. 同じ環境で新しいBashを開き、空欄に初回の控えを入れます。上から教材フォルダーの絶対パス、教材の版、アカウント番号、呼び出し元のARN、アプリとReaderのStackIdです。**Readerの作成を一度も始めていない場合だけ**最後を空欄にします。最初に控えた教材の版は、サンプルアプリの版とは異なります。
+
+```bash
+export REPO_ROOT=''
+S04_REV=''
+export EXPECTED_ACCOUNT=''
+export EXPECTED_CALLER_ARN=''
+export APP_STACK_ID=''
+export READER_STACK_ID=''
+```
+
+2. [URLを照合する関数](#stack-url-function)の定義だけを実行してここに戻ります。次の枠で元の仮想環境を有効にし、[呼び出し元](https://docs.aws.amazon.com/cli/latest/reference/sts/get-caller-identity.html)と[スタック](https://docs.aws.amazon.com/cli/latest/reference/cloudformation/describe-stacks.html)を照合します。ここでは作成も削除もしません。
+
+```bash
+s04_restore() {
+  local who
+  umask 077
+  [[ "$REPO_ROOT" == /* && "$S04_REV" =~ ^[0-9a-f]{40}$ ]] || return 1
+  [[ "$EXPECTED_ACCOUNT" =~ ^[0-9]{12}$ && -n "$EXPECTED_CALLER_ARN" && -n "$APP_STACK_ID" ]] || return 1
+  cd -P "$REPO_ROOT" && test "$PWD" = "$REPO_ROOT" &&
+    test "$(git rev-parse --show-toplevel)" = "$REPO_ROOT" &&
+    test "$(git rev-parse HEAD)" = "$S04_REV" &&
+    git diff --quiet HEAD -- harness/sections/s04 || return 1
+  export EXERCISE_DIR="$REPO_ROOT/harness/sections/s04"
+  export AWS_REGION=ap-northeast-1 AWS_DEFAULT_REGION=ap-northeast-1
+  export AWS_MAX_ATTEMPTS=1 AWS_PAGER="" AWS_DEFAULT_OUTPUT=json
+  export APP_STACK=s04-498-app READER_STACK=s04-498-reader
+  source "$REPO_ROOT/.venv-s04/bin/activate" &&
+    test "$(command -v python)" = "$REPO_ROOT/.venv-s04/bin/python" &&
+    cd -P "$EXERCISE_DIR" && test "$PWD" = "$EXERCISE_DIR" || return 1
+  who=$(aws sts get-caller-identity) || return 1
+  jq -e --arg a "$EXPECTED_ACCOUNT" --arg c "$EXPECTED_CALLER_ARN" \
+    '.Account == $a and .Arn == $c' <<<"$who" >/dev/null || return 1
+  FUNCTION_URL=$(checked_function_url "$APP_STACK" "$APP_STACK_ID" FunctionUrl) || return 1
+  if [[ -n "$READER_STACK_ID" ]]; then
+    READER_FUNCTION_URL=$(checked_function_url "$READER_STACK" "$READER_STACK_ID" ReaderFunctionUrl) || return 1
+    [[ -n "$READER_FUNCTION_URL" && "$FUNCTION_URL" != "$READER_FUNCTION_URL" ]] || return 1
+    export READER_FUNCTION_URL
+  else
+    python provision.py preflight --expected-account "$EXPECTED_ACCOUNT" \
+      --expected-caller-arn "$EXPECTED_CALLER_ARN"
+  fi
+}
+s04_restore && echo '作業場所・教材の版・呼び出し元・スタックを確認'
+```
+
+3. 「作業場所・教材の版・呼び出し元・スタックを確認」が表示された場合だけ、最後に確認したところから片付けます。表示されなければ、その端末では先に進みません。現在のARNや同名のスタックのIDで控えを書き換えず、照合できなかった項目と止まった手順を管理者または講師に伝えます。
+
+| 残っているもの | 次に行うこと |
+| --- | --- |
+| Gatewayと、作成した場合はHarness | [Gatewayの記録を照合](gateway.md#gateway-reconnect)し、Harnessがあれば先に片付けます。 |
+| Readerとアプリだけ | Gatewayを作り始めていないか、Gatewayまでの削除を確認済みなら、[手順4](#stack-cleanup)へ進みます。 |
+| 最初に作ったアプリだけ | Readerの作成前に中止した場合に限り、[アプリ単独の手順](#app-only)へ進みます。 |
+
+ファイルが見つからないだけでは削除済みかどうかは分かりません。控えと状態ファイルに食い違いがあれば作業を止め、状態ファイルは残してください。
