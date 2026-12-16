@@ -1,0 +1,2 @@
+boto3==1.43.69
+mcp-proxy-for-aws==1.8.0

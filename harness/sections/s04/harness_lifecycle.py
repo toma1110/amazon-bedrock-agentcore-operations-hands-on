@@ -1,0 +1,693 @@
+"""Narrow #498 managed Harness lifecycle helper (source candidate; not run).
+
+Use preflight before create. Creation is intentionally single-shot: if a write
+has an ambiguous outcome, reconcile its exact resource read-only before doing
+anything else. Cleanup only deletes resources recorded by this helper.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import sys
+import time
+import uuid
+from pathlib import Path
+
+import boto3
+from botocore.config import Config
+from botocore.exceptions import ClientError
+
+REGION = "ap-northeast-1"
+HARNESS = "s04_498_harness"
+ROLE = "s04-498-harness-exec"
+GATEWAY = "s04-498-gateway"
+DEFAULT_MODEL_ID = "amazon.nova-lite-v1:0"
+MODEL_IDS = (DEFAULT_MODEL_ID, "qwen.qwen3-coder-480b-a35b-v1:0")
+TOOL = "read_request_log"
+ALIAS = "gw"
+POLICY_NAME = "s04-498-harness-exec"
+CEDAR_POLICY_NAME = "s04_498_harness_read_request_log"
+TAGS = {"Issue": "498", "Course": "amazon-bedrock-agentcore-operations", "Purpose": "s04-harness-gate"}
+STATE = Path(__file__).with_name("harness-state.json")
+CFG = Config(connect_timeout=10, read_timeout=120, retries={"total_max_attempts": 1})
+HARNESS_ENVIRONMENT = {"agentCoreRuntimeEnvironment": {"lifecycleConfiguration": {
+    "idleRuntimeSessionTimeout": 60, "maxLifetime": 600,
+}}}
+
+
+class Stop(RuntimeError):
+    pass
+
+
+def save(value: dict) -> None:
+    temp = STATE.with_suffix(".tmp")
+    temp.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    temp.replace(STATE)
+
+
+def load() -> dict:
+    try:
+        value = json.loads(STATE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, json.JSONDecodeError) as exc:
+        raise Stop("Harness state is unreadable; preserve it and reconcile read-only") from exc
+    if not isinstance(value, dict):
+        raise Stop("Harness state is not an object; preserve it and reconcile read-only")
+    return value
+
+
+def clients() -> dict:
+    session = boto3.Session(region_name=REGION)
+    return {name: session.client(name, config=CFG) for name in (
+        "sts", "iam", "bedrock", "bedrock-agentcore-control")}
+
+
+def gateway(control: object) -> dict:
+    matches = []
+    pager = control.get_paginator("list_gateways")
+    for page in pager.paginate():
+        matches.extend(g for g in page.get("items", []) if g.get("name") == GATEWAY)
+    if len(matches) != 1:
+        raise Stop(f"Expected exactly one {GATEWAY}; found {len(matches)}")
+    item = matches[0]
+    if item.get("status") != "READY" or not item.get("gatewayId"):
+        raise Stop("Dedicated Gateway is not READY or lacks its exact ARN/ID")
+    found = control.get_gateway(gatewayIdentifier=item["gatewayId"])
+    if (found.get("gatewayId") != item.get("gatewayId") or not found.get("gatewayArn")
+            or found.get("name") != GATEWAY):
+        raise Stop("GetGateway did not return the exact dedicated Gateway ARN/name")
+    return {**item, **found}
+
+
+def attached_engine(control: object, gateway_info: dict, account: str) -> dict:
+    """Read the Gateway's own engine reference and verify ARN/ID identity."""
+    cfg = gateway_info.get("policyEngineConfiguration") or {}
+    engine_arn = cfg.get("arn")
+    mode = cfg.get("mode")
+    arn_re = rf"^arn:aws:bedrock-agentcore:{re.escape(REGION)}:{re.escape(account)}:policy-engine/([^/]+)$"
+    match = re.fullmatch(arn_re, engine_arn or "")
+    if mode != "ENFORCE" or not match:
+        raise Stop("Exact Gateway must reference a same-account Tokyo policy engine in ENFORCE mode")
+    engine_id = match.group(1)
+    engine = control.get_policy_engine(policyEngineId=engine_id)
+    if (engine.get("policyEngineId") != engine_id or engine.get("policyEngineArn") != engine_arn
+            or engine.get("status") != "ACTIVE"):
+        raise Stop("Gateway policy engine ARN/ID readback does not match or is not ACTIVE")
+    return {"arn": engine_arn, "id": engine_id, "mode": mode}
+
+
+def verify_recorded_gateway(control: object, state: dict) -> dict:
+    current = control.get_gateway(gatewayIdentifier=state["gateway_id"])
+    if (current.get("status") != "READY" or current.get("gatewayId") != state.get("gateway_id")
+            or current.get("name") != GATEWAY
+            or current.get("gatewayArn") != state.get("gateway_arn")):
+        raise Stop("Current exact Gateway ID/name/ARN differs from Harness ownership state")
+    engine = attached_engine(control, current, state["account"])
+    if (engine["arn"] != state.get("policy_engine_arn")
+            or engine["id"] != state.get("policy_engine_id")
+            or engine["mode"] != "ENFORCE"):
+        raise Stop("Current Gateway policy-engine config differs from recorded ENFORCE engine")
+    return {**current, "verifiedPolicyEngine": engine}
+
+
+def expected(account: str, gateway_arn: str, model_id: str) -> tuple[dict, dict]:
+    # AWS Harness managed sessions execute as runtime resources named
+    # harness_<harnessName>-<generated suffix>; scope the service trust to that
+    # runtime family, not every AgentCore resource in the account.
+    trust = {"Version": "2012-10-17", "Statement": [{
+        "Effect": "Allow", "Principal": {"Service": "bedrock-agentcore.amazonaws.com"},
+        "Action": "sts:AssumeRole", "Condition": {
+            "StringEquals": {"aws:SourceAccount": account},
+            "ArnLike": {"aws:SourceArn": [
+                f"arn:aws:bedrock-agentcore:{REGION}:{account}:harness/{HARNESS}-*",
+                f"arn:aws:bedrock-agentcore:{REGION}:{account}:runtime/harness_{HARNESS}-*",
+            ]},
+        },
+    }]}
+    log_group = f"arn:aws:logs:{REGION}:{account}:log-group:/aws/bedrock-agentcore/runtimes/harness_{HARNESS}-*"
+    policy = {"Version": "2012-10-17", "Statement": [
+        {"Sid": "InvokeOnlyIssue498Gateway", "Effect": "Allow",
+         "Action": "bedrock-agentcore:InvokeGateway", "Resource": gateway_arn},
+        {"Sid": "InvokeOnlyVerifiedNovaLite" if model_id == DEFAULT_MODEL_ID else "InvokeOnlyQwen3Coder", "Effect": "Allow",
+         "Action": ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"],
+         "Resource": f"arn:aws:bedrock:{REGION}::foundation-model/{model_id}"},
+        {"Sid": "HarnessLogs", "Effect": "Allow",
+         "Action": ["logs:CreateLogGroup", "logs:DescribeLogStreams"], "Resource": log_group},
+        {"Sid": "HarnessLogStreams", "Effect": "Allow",
+         "Action": ["logs:CreateLogStream", "logs:PutLogEvents"], "Resource": log_group + ":log-stream:*"},
+        {"Sid": "HarnessLogGroupNamesInTokyo", "Effect": "Allow", "Action": "logs:DescribeLogGroups",
+         "Resource": "*", "Condition": {"StringEquals": {"aws:RequestedRegion": REGION}}},
+        {"Sid": "HarnessMetrics", "Effect": "Allow", "Action": "cloudwatch:PutMetricData", "Resource": "*",
+         "Condition": {"StringEquals": {"cloudwatch:namespace": "bedrock-agentcore"}}},
+        {"Sid": "EcrPublicTokenAccess", "Effect": "Allow",
+         "Action": "ecr-public:GetAuthorizationToken", "Resource": "*"},
+        {"Sid": "StsForEcrPublicPull", "Effect": "Allow", "Action": "sts:GetServiceBearerToken", "Resource": "*",
+         "Condition": {"StringEquals": {"sts:AWSServiceName": "ecr-public.amazonaws.com"}}},
+        {"Sid": "HarnessWorkloadIdentityToken", "Effect": "Allow",
+         "Action": "bedrock-agentcore:GetWorkloadAccessToken", "Resource": [
+             f"arn:aws:bedrock-agentcore:{REGION}:{account}:workload-identity-directory/default",
+             f"arn:aws:bedrock-agentcore:{REGION}:{account}:workload-identity-directory/default/workload-identity/harness_{HARNESS}-*",
+         ]},
+    ]}
+    return trust, policy
+
+
+def harness_request(state: dict) -> dict:
+    """Rebuild the single approved #498 CreateHarness payload deterministically."""
+    if (state.get("harness_name") != HARNESS or state.get("role_name") != ROLE
+            or state.get("model_id") not in MODEL_IDS or not state.get("gateway_arn")
+            or not state.get("allowed_tool", "").startswith("@gw/s04-498-reader___")
+            or not state.get("allowed_tool", "").endswith(TOOL)):
+        raise Stop("Saved Harness request inputs differ from the fixed #498 target")
+    token = state.get("client_token")
+    if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}0", token):
+        raise Stop("Saved original CreateHarness client token is missing or malformed")
+    return {
+        "harnessName": HARNESS,
+        "clientToken": token,
+        "executionRoleArn": state["role_arn"],
+        "environment": HARNESS_ENVIRONMENT,
+        "model": {"bedrockModelConfig": {
+            "modelId": state["model_id"], "apiFormat": "converse_stream", "maxTokens": 256, "temperature": 0,
+        }},
+        "tools": [{"type": "agentcore_gateway", "name": ALIAS,
+                   "config": {"agentCoreGateway": {"gatewayArn": state["gateway_arn"]}}}],
+        "allowedTools": [state["allowed_tool"]],
+        "memory": {"disabled": {}},
+        "maxIterations": 2,
+        "maxTokens": 256,
+        "timeoutSeconds": 60,
+        "tags": TAGS,
+    }
+
+
+def request_fingerprint(request: dict) -> str:
+    encoded = json.dumps(request, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest().upper()
+
+
+def verify_harness_readback(harness: dict, request: dict, harness_id: str, arn: str) -> None:
+    expected_lifecycle = request["environment"]["agentCoreRuntimeEnvironment"]["lifecycleConfiguration"]
+    lifecycle = harness.get("environment", {}).get("agentCoreRuntimeEnvironment", {}).get("lifecycleConfiguration")
+    if (harness.get("harnessId") != harness_id or harness.get("arn") != arn
+            or harness.get("harnessName") != request["harnessName"]
+            or harness.get("executionRoleArn") != request["executionRoleArn"]
+            or lifecycle != expected_lifecycle
+            or harness.get("model") != request["model"]
+            or harness.get("tools") != request["tools"]
+            or harness.get("allowedTools") != request["allowedTools"]
+            or harness.get("memory") != request["memory"]
+            or harness.get("maxIterations") != request["maxIterations"]
+            or harness.get("maxTokens") != request["maxTokens"]
+            or harness.get("timeoutSeconds") != request["timeoutSeconds"]):
+        raise Stop("GetHarness config readback differs from the exact #498 CreateHarness request")
+
+
+def record_create_error(state: dict, exc: ClientError, operation: str) -> None:
+    response = exc.response
+    error = response.get("Error", {})
+    record = {
+        "operation": operation,
+        "code": error.get("Code", "Unknown"),
+        "message": error.get("Message", ""),
+        "request_id": response.get("ResponseMetadata", {}).get("RequestId"),
+    }
+    state["last_create_error"] = record
+    state["phase"] = f"{operation.lower()}-error"
+    save(state)
+    # Provider error metadata only; never print the Harness request payload.
+    raise Stop(json.dumps(record, ensure_ascii=False, sort_keys=True)) from None
+
+
+def preflight(args: argparse.Namespace, c: dict) -> None:
+    ident = c["sts"].get_caller_identity()
+    if (ident.get("Account") != args.expected_account or ident.get("Arn") != args.expected_caller_arn
+            or args.expected_caller_arn.split(":")[4] != args.expected_account):
+        raise Stop("Account or exact caller ARN differs from the approved #498 preflight")
+    if args.model_id not in MODEL_IDS:
+        raise Stop("Model ID is outside the constrained #498 candidate set")
+    availability = c["bedrock"].get_foundation_model_availability(modelId=args.model_id)
+    canonical_model_id = args.model_id.rsplit(":", 1)[0]
+    if availability.get("modelId") not in {args.model_id, canonical_model_id}:
+        raise Stop("Model availability response did not match the selected version or its canonical base ID")
+    readiness = {key: availability.get(key) for key in (
+        "regionAvailability", "entitlementAvailability", "authorizationStatus")}
+    readiness["agreementStatus"] = (availability.get("agreementAvailability") or {}).get("status")
+    if readiness != {"regionAvailability": "AVAILABLE", "entitlementAvailability": "AVAILABLE",
+                     "authorizationStatus": "AUTHORIZED", "agreementStatus": "AVAILABLE"}:
+        raise Stop(f"Current caller/account model readiness is not available/authorized: {readiness}")
+    details = c["bedrock"].get_foundation_model(modelIdentifier=args.model_id).get("modelDetails", {})
+    lifecycle = details.get("modelLifecycle", {}).get("status")
+    if details.get("modelId") != args.model_id or lifecycle != "ACTIVE":
+        raise Stop(f"Exact selected model version is not ACTIVE for this account/region (modelId={details.get('modelId')!r}, status={lifecycle!r})")
+    inference_types = details.get("inferenceTypesSupported")
+    if not inference_types or "ON_DEMAND" not in inference_types:
+        raise Stop(f"Exact selected model version does not support ON_DEMAND inference: {inference_types}")
+    if details.get("responseStreamingSupported") is not True:
+        raise Stop("Exact selected model version does not advertise response streaming support")
+    gw = gateway(c["bedrock-agentcore-control"])
+    engine = attached_engine(c["bedrock-agentcore-control"], gw, args.expected_account)
+    try:
+        c["iam"].get_role(RoleName=ROLE)
+    except c["iam"].exceptions.NoSuchEntityException:
+        pass
+    else:
+        raise Stop(f"Exact dedicated role {ROLE} already exists; reconcile before proceeding")
+    control = c["bedrock-agentcore-control"]
+    existing = []
+    token = None
+    while True:
+        request = {"maxResults": 100}
+        if token:
+            request["nextToken"] = token
+        page = control.list_harnesses(**request)
+        existing.extend(x for x in page.get("harnesses", []) if x.get("harnessName") == HARNESS)
+        token = page.get("nextToken")
+        if not token:
+            break
+    if existing:
+        raise Stop(f"Exact Harness {HARNESS} already exists; reconcile before proceeding")
+    if load():
+        raise Stop("Owned Harness state already exists; reconcile it before a new create")
+    selector = args.tool_selector
+    if (not selector.startswith("@gw/s04-498-reader___") or not selector.endswith(TOOL)
+            or len(selector) > 64 or "/" in selector[len("@gw/"):]):
+        raise Stop("Supply the exact discovered @gw/s04-498-reader___...read_request_log selector (<=64 chars)")
+    print(json.dumps({"readOnly": True, "account": args.expected_account, "callerArn": ident["Arn"],
+                      "region": REGION, "modelId": args.model_id, "modelStatus": lifecycle,
+                      "modelReadiness": readiness,
+                      "modelReadinessScope": "current caller/account; not proof of future Harness runtime access",
+                      "gatewayArn": gw["gatewayArn"], "gatewayId": gw["gatewayId"],
+                      "policyEngineArn": engine["arn"], "policyEngineId": engine["id"],
+                      "policyMode": engine["mode"],
+                      "harnessName": HARNESS, "roleName": ROLE, "toolSelector": selector,
+                      "memory": "disabled", "writes": 0}, indent=2))
+
+
+def create(args: argparse.Namespace, c: dict) -> None:
+    # Fresh identity/resource/model checks immediately precede the first write.
+    preflight(args, c)
+    gw = gateway(c["bedrock-agentcore-control"])
+    engine = attached_engine(c["bedrock-agentcore-control"], gw, args.expected_account)
+    role_arn = f"arn:aws:iam::{args.expected_account}:role/{ROLE}"
+    trust, policy = expected(args.expected_account, gw["gatewayArn"], args.model_id)
+    state = {"issue": "498", "account": args.expected_account, "region": REGION, "caller_arn": args.expected_caller_arn,
+             "gateway_arn": gw["gatewayArn"], "gateway_id": gw["gatewayId"], "harness_name": HARNESS,
+             "policy_engine_arn": engine["arn"], "policy_engine_id": engine["id"],
+             "policy_mode": engine["mode"],
+             "role_name": ROLE, "role_arn": role_arn, "allowed_tool": args.tool_selector, "model_id": args.model_id,
+             "client_token": uuid.uuid4().hex + "0", "harness_create_submitted": False,
+             "role_create_submitted": False, "cedar_policy": None, "phase": "preflight-complete"}
+    save(state)
+    state["role_create_submitted"] = True
+    state["phase"] = "role-create-submitted"
+    save(state)
+    try:
+        role_response = c["iam"].create_role(
+            RoleName=ROLE, Description="Temporary #498 managed Harness gate role",
+            AssumeRolePolicyDocument=json.dumps(trust), Tags=[{"Key": k, "Value": v} for k, v in TAGS.items()])
+    except ClientError as exc:
+        raise Stop(f"CreateRole returned {exc.response.get('Error', {}).get('Code')}; do not retry") from None
+    created_role = role_response.get("Role", {})
+    if created_role.get("Arn") != role_arn or not created_role.get("RoleId"):
+        raise Stop("CreateRole returned no matching exact ARN/RoleId; preserve state and reconcile read-only")
+    state["role_id"] = created_role["RoleId"]
+    state["role_created"] = True
+    state["phase"] = "role-created"
+    save(state)
+    state["role_policy_put_submitted"] = True
+    state["phase"] = "role-policy-put-submitted"
+    save(state)
+    c["iam"].put_role_policy(RoleName=ROLE, PolicyName=POLICY_NAME, PolicyDocument=json.dumps(policy))
+    role = c["iam"].get_role(RoleName=ROLE)["Role"]
+    if role.get("Arn") != role_arn:
+        raise Stop("Created role ARN does not match the exact expected role")
+    state["phase"] = "role-ready"
+    save(state)
+    request = harness_request(state)
+    state["create_request_fingerprint"] = request_fingerprint(request)
+    state["harness_create_submitted"] = True
+    state["phase"] = "harness-create-submitted"
+    save(state)
+    try:
+        response = c["bedrock-agentcore-control"].create_harness(**request)
+    except ClientError as exc:
+        record_create_error(state, exc, "CreateHarness")
+    obj = response.get("harness", {})
+    if not obj.get("harnessId") or not obj.get("arn"):
+        raise Stop("CreateHarness response lacks exact ID/ARN; reconcile by exact name")
+    state.update({"harness_id": obj["harnessId"], "harness_arn": obj["arn"],
+                  "phase": "harness-awaiting-ready"})
+    save(state)
+    readback = wait_harness_ready(c["bedrock-agentcore-control"], obj["harnessId"], obj["arn"], role_arn)
+    verify_harness_readback(readback, request, obj["harnessId"], obj["arn"])
+    lifecycle = readback["environment"]["agentCoreRuntimeEnvironment"]["lifecycleConfiguration"]
+    state["harness_readback_verified"] = True
+    state["managed_runtime_lifecycle"] = lifecycle
+    state["phase"] = "harness-ready-for-policy"
+    save(state)
+    print(json.dumps({"created": True, "harnessId": obj["harnessId"], "harnessArn": obj["arn"],
+                      "gatewayArn": gw["gatewayArn"], "allowedTool": args.tool_selector,
+                      "managedRuntimeLifecycle": lifecycle,
+                      "memory": "disabled", "maxIterations": 2, "maxTokens": 256,
+                      "timeoutSeconds": 60, "next": "independently verify direct IAM/Cedar proof before inserting the dedicated Harness Cedar permit and invoking once"}, indent=2))
+
+
+def wait_harness_ready(control: object, harness_id: str, harness_arn: str, role_arn: str,
+                       *, timeout_seconds: int = 240, interval_seconds: int = 4) -> dict:
+    """Poll bounded GetHarness reads; retain ownership state on every failure."""
+    started = time.monotonic()
+    deadline = started + timeout_seconds
+    reads = 0
+    terminal_failures = {"CREATE_FAILED", "UPDATE_FAILED", "DELETE_FAILED"}
+    while True:
+        if reads and time.monotonic() >= deadline:
+            raise Stop(f"Timed out after {timeout_seconds} seconds waiting for Harness READY; preserve accepted state")
+        try:
+            harness = control.get_harness(harnessId=harness_id)["harness"]
+        except ClientError as exc:
+            raise Stop(f"GetHarness polling failed with {exc.response.get('Error', {}).get('Code')}; preserve accepted state") from None
+        reads += 1
+        if (harness.get("harnessId") != harness_id or harness.get("arn") != harness_arn
+                or harness.get("harnessName") != HARNESS or harness.get("executionRoleArn") != role_arn):
+            raise Stop("GetHarness ID/ARN/name/role changed while waiting; preserve accepted state")
+        status = harness.get("status")
+        if status == "READY":
+            if time.monotonic() > deadline:
+                raise Stop(f"Harness became READY after the {timeout_seconds}-second deadline; preserve accepted state")
+            return harness
+        if status in terminal_failures:
+            raise Stop(f"Harness entered terminal {status}; preserve accepted state for reconciliation")
+        if status != "CREATING":
+            raise Stop(f"Harness entered unexpected status {status!r}; preserve accepted state")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise Stop(f"Timed out after {timeout_seconds} seconds waiting for Harness READY; preserve accepted state")
+        time.sleep(min(interval_seconds, remaining))
+
+
+def exact_harnesses(control: object) -> list[dict]:
+    matches = []
+    token = None
+    while True:
+        request = {"maxResults": 100}
+        if token:
+            request["nextToken"] = token
+        page = control.list_harnesses(**request)
+        matches.extend(x for x in page.get("harnesses", []) if x.get("harnessName") == HARNESS)
+        token = page.get("nextToken")
+        if not token:
+            return matches
+
+
+def verify_owned_role_for_resume(iam: object, state: dict) -> None:
+    if not state.get("role_created") or not state.get("role_id"):
+        raise Stop("State does not contain an accepted CreateRole RoleId; refusing resume")
+    role = iam.get_role(RoleName=ROLE)["Role"]
+    tags = {item["Key"]: item["Value"] for item in iam.list_role_tags(RoleName=ROLE).get("Tags", [])}
+    trust, policy = expected(state["account"], state["gateway_arn"], state["model_id"])
+    inline_names = iam.list_role_policies(RoleName=ROLE).get("PolicyNames", [])
+    attached = iam.list_attached_role_policies(RoleName=ROLE).get("AttachedPolicies", [])
+    if (role.get("Arn") != state.get("role_arn") or role.get("RoleId") != state.get("role_id")
+            or tags != TAGS or role.get("AssumeRolePolicyDocument") != trust
+            or inline_names != [POLICY_NAME] or attached):
+        raise Stop("Exact saved role identity/tags/trust/sole-inline-policy check failed; no resume")
+    actual = iam.get_role_policy(RoleName=ROLE, PolicyName=POLICY_NAME)["PolicyDocument"]
+    if json.dumps(actual, sort_keys=True) != json.dumps(policy, sort_keys=True):
+        raise Stop("Saved role inline permissions differ from the approved exact policy; no resume")
+
+
+def resume_create(args: argparse.Namespace, c: dict) -> None:
+    state = load()
+    if (not state or state.get("issue") != "498" or state.get("account") != args.expected_account
+            or state.get("region") != REGION or state.get("caller_arn") != args.expected_caller_arn
+            or state.get("gateway_name", GATEWAY) != GATEWAY
+            or state.get("harness_name") != HARNESS or state.get("role_name") != ROLE
+            or state.get("model_id") != args.model_id or args.model_id not in MODEL_IDS
+            or state.get("allowed_tool") != args.tool_selector):
+        raise Stop("Saved state does not match exact #498 Harness, caller, Gateway and tool")
+    ident = c["sts"].get_caller_identity()
+    if (ident.get("Account") != args.expected_account or ident.get("Arn") != args.expected_caller_arn
+            or args.expected_caller_arn.split(":")[4] != args.expected_account):
+        raise Stop("Current exact account/caller preflight failed; no resume")
+
+    control = c["bedrock-agentcore-control"]
+    current_gateway = gateway(control)
+    engine = attached_engine(control, current_gateway, args.expected_account)
+    if (current_gateway.get("gatewayId") != state.get("gateway_id")
+            or current_gateway.get("gatewayArn") != state.get("gateway_arn")
+            or engine.get("id") != state.get("policy_engine_id")
+            or engine.get("arn") != state.get("policy_engine_arn") or engine.get("mode") != "ENFORCE"):
+        raise Stop("Current exact Gateway or ENFORCE Policy Engine differs from saved CreateHarness request")
+
+    request = harness_request(state)
+    fingerprint = request_fingerprint(request)
+    # First reconcile the exact name read-only. Any existing resource blocks
+    # another create, including after an ambiguous previous CreateHarness.
+    saved_id, saved_arn = state.get("harness_id"), state.get("harness_arn")
+    before_acceptance = state.get("phase") in {
+        "harness-create-submitted", "createharness-error", "harness-resume-submitted", "resumecreateharness-error",
+    }
+    if bool(saved_id) != bool(saved_arn) or (not saved_id and not before_acceptance):
+        raise Stop("Incomplete accepted Harness ID/ARN; preserve state and reconcile read-only")
+    existing = exact_harnesses(control)
+    if len(existing) > 1:
+        raise Stop("Multiple exact-name Harnesses exist; preserve all and reconcile read-only")
+    if existing:
+        harness_id = existing[0].get("harnessId")
+        if not harness_id:
+            raise Stop("Listed exact-name Harness has no ID; preserve state and reconcile")
+        harness = control.get_harness(harnessId=harness_id)["harness"]
+        arn = harness.get("arn")
+        if not arn:
+            raise Stop("GetHarness for the existing exact-name resource lacks ARN; do not submit")
+        if saved_id and (harness_id != saved_id or arn != saved_arn):
+            raise Stop("Existing Harness ID or ARN differs from the accepted one; preserve state")
+        verify_harness_readback(harness, request, harness_id, arn)
+        verify_owned_role_for_resume(c["iam"], state)
+        state.update({"harness_id": harness_id, "harness_arn": arn,
+                      "create_request_fingerprint": fingerprint,
+                      "phase": "harness-existing-reconciled"})
+        if harness.get("status") == "READY":
+            state["harness_readback_verified"] = True
+            state["managed_runtime_lifecycle"] = HARNESS_ENVIRONMENT["agentCoreRuntimeEnvironment"]["lifecycleConfiguration"]
+        else:
+            state.pop("harness_readback_verified", None)
+            state.pop("managed_runtime_lifecycle", None)
+        save(state)
+        if harness.get("status") != "READY":
+            raise Stop(f"Exact prior Harness exists in status {harness.get('status')!r}; no CreateHarness submitted")
+        print(json.dumps({"existingHarnessPreserved": True, "harnessId": harness_id,
+                          "harnessArn": arn, "status": "READY", "createSubmitted": False}, indent=2))
+        return
+
+    if state.get("harness_id"):
+        raise Stop("Saved accepted Harness ID is absent from exact-name listing; never resubmit CreateHarness")
+    if not state.get("harness_create_submitted"):
+        raise Stop("State does not prove an original CreateHarness submission; no resume")
+    if state.get("resume_create_submitted"):
+        raise Stop("The one explicit same-token resume was already submitted; reconcile read-only")
+    token = state.get("client_token")
+    if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}0", token):
+        raise Stop("Original CreateHarness client token is missing or malformed; no resume")
+    verify_owned_role_for_resume(c["iam"], state)
+    prior_fingerprint = state.get("create_request_fingerprint")
+    if prior_fingerprint and prior_fingerprint != fingerprint:
+        raise Stop("Rebuilt CreateHarness request differs from the saved fingerprint; no resume")
+    state["create_request_fingerprint"] = fingerprint
+    state["resume_create_submitted"] = True
+    state["phase"] = "harness-resume-submitted"
+    save(state)
+    try:
+        response = control.create_harness(**request)
+    except ClientError as exc:
+        record_create_error(state, exc, "ResumeCreateHarness")
+    obj = response.get("harness", {})
+    if not obj.get("harnessId") or not obj.get("arn"):
+        raise Stop("Resume CreateHarness response lacks exact ID/ARN; do not resubmit")
+    state.update({"harness_id": obj["harnessId"], "harness_arn": obj["arn"],
+                  "phase": "harness-awaiting-ready"})
+    save(state)
+    harness = wait_harness_ready(control, obj["harnessId"], obj["arn"], state["role_arn"])
+    verify_harness_readback(harness, request, obj["harnessId"], obj["arn"])
+    state["harness_readback_verified"] = True
+    state["managed_runtime_lifecycle"] = HARNESS_ENVIRONMENT["agentCoreRuntimeEnvironment"]["lifecycleConfiguration"]
+    state["phase"] = "harness-ready-for-policy"
+    save(state)
+    print(json.dumps({"resumedOnce": True, "harnessId": obj["harnessId"],
+                      "harnessArn": obj["arn"], "status": "READY",
+                      "createRequestFingerprint": fingerprint}, indent=2))
+
+
+def cedar_statement(state: dict) -> str:
+    account = state["account"]
+    principal = f"arn:aws:sts::{account}:assumed-role/{ROLE}"
+    tool_name = state["allowed_tool"].split("/", 1)[1]
+    return (f'permit (principal == AgentCore::IamEntity::"{principal}", '
+            f'action == AgentCore::Action::"{tool_name}", '
+            f'resource == AgentCore::Gateway::"{state["gateway_arn"]}");')
+
+
+def record_permit(args: argparse.Namespace, c: dict) -> None:
+    state = load()
+    if (not state or state.get("account") != args.expected_account or state.get("region") != REGION
+            or state.get("model_id") not in MODEL_IDS or state.get("model_id") != args.model_id
+            or state.get("caller_arn") != args.expected_caller_arn or not state.get("harness_arn")
+            or not state.get("harness_readback_verified")
+            or state.get("managed_runtime_lifecycle") != HARNESS_ENVIRONMENT["agentCoreRuntimeEnvironment"]["lifecycleConfiguration"]):
+        raise Stop("No matching created #498 Harness state; refusing to record a policy")
+    ident = c["sts"].get_caller_identity()
+    if ident.get("Account") != args.expected_account or ident.get("Arn") != args.expected_caller_arn:
+        raise Stop("Account or exact caller ARN differs from policy-recording preflight")
+    if state.get("cedar_policy"):
+        raise Stop("A Harness Cedar policy is already recorded; reconcile before continuing")
+    control = c["bedrock-agentcore-control"]
+    if args.policy_engine_id != state.get("policy_engine_id"):
+        raise Stop("Supplied Policy Engine ID is not the exact ID captured from this Gateway")
+    verify_recorded_gateway(control, state)
+    policy = control.get_policy(policyEngineId=args.policy_engine_id, policyId=args.policy_id)
+    if (policy.get("policyEngineId") != state["policy_engine_id"]
+            or policy.get("name") != CEDAR_POLICY_NAME or policy.get("status") != "ACTIVE"
+            or policy.get("definition", {}).get("cedar", {}).get("statement") != cedar_statement(state)):
+        raise Stop("Cedar policy name/status/statement does not exactly match the dedicated Harness permit")
+    state["cedar_policy"] = {"engine_id": args.policy_engine_id, "policy_id": args.policy_id,
+                             "name": CEDAR_POLICY_NAME, "statement": cedar_statement(state)}
+    save(state)
+    print(json.dumps({"recorded": True, "policyEngineId": args.policy_engine_id,
+                      "policyId": args.policy_id, "policyName": CEDAR_POLICY_NAME}, indent=2))
+
+
+def cleanup(args: argparse.Namespace, c: dict) -> None:
+    state = load()
+    if (not state or state.get("account") != args.expected_account or state.get("region") != REGION
+            or state.get("model_id") not in MODEL_IDS or state.get("model_id") != args.model_id):
+        raise Stop("No matching owned #498 state; refusing cleanup")
+    ident = c["sts"].get_caller_identity()
+    if (ident.get("Account") != args.expected_account or ident.get("Arn") != args.expected_caller_arn
+            or args.expected_caller_arn.split(":")[4] != args.expected_account):
+        raise Stop("Account or exact caller ARN differs from cleanup preflight")
+    if state.get("caller_arn") != args.expected_caller_arn:
+        raise Stop("Cleanup caller ARN differs from the recorded create preflight")
+    control = c["bedrock-agentcore-control"]
+    # Cedar permit must be removed first; its exact ID is recorded separately
+    # after the direct A/B proof. The operator removes it before this command.
+    if state.get("cedar_policy"):
+        engine_id, policy_id = state["cedar_policy"].get("engine_id"), state["cedar_policy"].get("policy_id")
+        if not engine_id or not policy_id:
+            raise Stop("Recorded Harness Cedar policy identity is incomplete")
+        if engine_id != state.get("policy_engine_id"):
+            raise Stop("Recorded Cedar policy engine ID differs from the exact Gateway engine")
+        verify_recorded_gateway(control, state)
+        try:
+            policy = control.get_policy(policyEngineId=engine_id, policyId=policy_id)
+        except control.exceptions.ResourceNotFoundException:
+            if not state.get("cedar_delete_submitted"):
+                raise Stop("Recorded Cedar permit is absent without a recorded delete; reconcile ownership")
+            state["cedar_policy"] = None
+            state["phase"] = "cedar-permit-absent"
+            save(state)
+            policy = None
+        if policy is None:
+            pass
+        elif (policy.get("policyEngineId") != state.get("policy_engine_id")
+                or policy.get("name") != CEDAR_POLICY_NAME
+                or policy.get("definition", {}).get("cedar", {}).get("statement") != state["cedar_policy"].get("statement")
+                or state["cedar_policy"].get("statement") != cedar_statement(state)):
+            raise Stop("Cedar policy no longer matches recorded exact permit; refusing deletion")
+        elif state.get("cedar_delete_submitted"):
+            raise Stop("Cedar policy delete was already submitted and policy remains; reconcile read-only")
+        else:
+            state["cedar_delete_submitted"] = True
+            save(state)
+            c["bedrock-agentcore-control"].delete_policy(policyEngineId=engine_id, policyId=policy_id)
+            raise Stop("Cedar policy delete submitted once; confirm exact policy absence before resuming Harness cleanup")
+    if state.get("harness_create_submitted") and not state.get("harness_id"):
+        raise Stop("CreateHarness outcome is ambiguous; list/read exact name and reconcile before cleanup")
+    if state.get("harness_id"):
+        try:
+            harness = control.get_harness(harnessId=state["harness_id"])["harness"]
+        except control.exceptions.ResourceNotFoundException:
+            harness = None
+        if harness:
+            if state.get("phase") == "harness-delete-submitted":
+                raise Stop("DeleteHarness was already submitted and Harness remains; reconcile read-only")
+            if (harness.get("harnessId") != state["harness_id"] or harness.get("harnessName") != HARNESS
+                    or harness.get("arn") != state.get("harness_arn") or harness.get("executionRoleArn") != state.get("role_arn")):
+                raise Stop("GetHarness identity differs from recorded ownership; refusing deletion")
+            state["phase"] = "harness-delete-submitted"
+            save(state)
+            control.delete_harness(harnessId=state["harness_id"], clientToken=uuid.uuid4().hex + "0",
+                                   deleteManagedMemory=False)
+            raise Stop("DeleteHarness submitted once; confirm exact harness absence read-only before resuming")
+        state["harness_absent_confirmed"] = True
+        state["phase"] = "harness-absent"
+        save(state)
+    if state.get("role_create_submitted"):
+        try:
+            role = c["iam"].get_role(RoleName=ROLE)["Role"]
+        except c["iam"].exceptions.NoSuchEntityException:
+            role = None
+        if role:
+            if not state.get("role_created") or not state.get("role_id"):
+                raise Stop("Existing role has no recorded CreateRole RoleId; cannot prove this helper owns it")
+            tags = {x["Key"]: x["Value"] for x in c["iam"].list_role_tags(RoleName=ROLE).get("Tags", [])}
+            trust, policy = expected(args.expected_account, state["gateway_arn"], state["model_id"])
+            inline_names = c["iam"].list_role_policies(RoleName=ROLE).get("PolicyNames", [])
+            if (role.get("Arn") != state.get("role_arn") or role.get("RoleId") != state.get("role_id")
+                    or tags != TAGS
+                    or role.get("AssumeRolePolicyDocument") != trust or inline_names not in ([POLICY_NAME], [])
+                    or c["iam"].list_attached_role_policies(RoleName=ROLE).get("AttachedPolicies")):
+                raise Stop("Role identity, tags, trust, or policy inventory differs; refusing deletion")
+            if inline_names == [POLICY_NAME]:
+                actual = c["iam"].get_role_policy(RoleName=ROLE, PolicyName=POLICY_NAME)["PolicyDocument"]
+                if json.dumps(actual, sort_keys=True) != json.dumps(policy, sort_keys=True):
+                    raise Stop("Role inline policy differs from this candidate; refusing deletion")
+            if inline_names == [POLICY_NAME] and not state.get("role_policy_delete_submitted"):
+                state["role_policy_delete_submitted"] = True
+                save(state)
+                c["iam"].delete_role_policy(RoleName=ROLE, PolicyName=POLICY_NAME)
+                raise Stop("Inline role policy delete submitted once; confirm absence before resuming")
+            if inline_names == [POLICY_NAME] and state.get("role_policy_delete_submitted"):
+                raise Stop("Inline policy delete was already submitted and policy remains; reconcile read-only")
+            # An absent inline policy is a known partial CreateRole outcome
+            # when the exact CreateRole response (RoleId/ARN), tags and trust
+            # were saved above. In particular, PutRolePolicy may have failed
+            # before attaching anything; no unrelated policy is removed here.
+            if not state.get("role_delete_submitted"):
+                state["role_delete_submitted"] = True
+                save(state)
+                c["iam"].delete_role(RoleName=ROLE)
+                raise Stop("Role delete submitted once; confirm exact role absence before resuming")
+            raise Stop("Role delete already submitted; confirm exact absence read-only")
+    STATE.unlink(missing_ok=True)
+    print("Owned Harness, Cedar permit, and execution role are absent; local ownership state removed.")
+
+
+def main() -> int:
+    p = argparse.ArgumentParser()
+    p.add_argument("action", choices=("preflight", "create", "resume-create", "record-permit", "cleanup"))
+    p.add_argument("--expected-account", required=True)
+    p.add_argument("--expected-caller-arn", required=True)
+    p.add_argument("--tool-selector", required=True)
+    p.add_argument("--model-id", choices=MODEL_IDS, default=DEFAULT_MODEL_ID)
+    p.add_argument("--policy-engine-id")
+    p.add_argument("--policy-id")
+    args = p.parse_args()
+    c = clients()
+    try:
+        if args.action == "record-permit" and not (args.policy_engine_id and args.policy_id):
+            raise Stop("record-permit requires exact --policy-engine-id and --policy-id")
+        {"preflight": preflight, "create": create, "resume-create": resume_create,
+         "record-permit": record_permit,
+         "cleanup": cleanup}[args.action](args, c)
+    except Stop as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

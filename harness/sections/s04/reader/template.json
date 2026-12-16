@@ -1,0 +1,101 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Issue 498 bounded read-only CloudWatch Logs reader with IAM-authenticated Lambda Function URL.",
+  "Parameters": {
+    "ReaderCode": {
+      "Type": "String",
+      "Description": "Source from reader/reader.py; provision.py supplies it without changing the handler.",
+      "MinLength": 1,
+      "MaxLength": 4096
+    }
+  },
+  "Resources": {
+    "ReaderLogGroup": {
+      "Type": "AWS::Logs::LogGroup",
+      "Properties": {
+        "LogGroupName": "/aws/lambda/s04-498-reader",
+        "RetentionInDays": 7
+      }
+    },
+    "ReaderRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "RoleName": "s04-498-reader",
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": { "Service": "lambda.amazonaws.com" },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "s04-498-reader-log-read-and-own-log-write",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Sid": "ReadOnlyExactSampleAppLogGroup",
+                  "Effect": "Allow",
+                  "Action": "logs:FilterLogEvents",
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/s04-498-app:*"
+                  }
+                },
+                {
+                  "Sid": "WriteOnlyReaderLogStreams",
+                  "Effect": "Allow",
+                  "Action": [ "logs:CreateLogStream", "logs:PutLogEvents" ],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/s04-498-reader:log-stream:*"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "ReaderFunction": {
+      "Type": "AWS::Lambda::Function",
+      "DependsOn": "ReaderLogGroup",
+      "Properties": {
+        "FunctionName": "s04-498-reader",
+        "Runtime": "python3.12",
+        "Handler": "index.handler",
+        "Role": { "Fn::GetAtt": [ "ReaderRole", "Arn" ] },
+        "Timeout": 10,
+        "MemorySize": 128,
+        "Architectures": [ "arm64" ],
+        "Environment": {
+          "Variables": { "APP_LOG_GROUP": "/aws/lambda/s04-498-app" }
+        },
+        "Code": { "ZipFile": { "Ref": "ReaderCode" } }
+      }
+    },
+    "ReaderFunctionUrl": {
+      "Type": "AWS::Lambda::Url",
+      "Properties": {
+        "AuthType": "AWS_IAM",
+        "TargetFunctionArn": { "Ref": "ReaderFunction" }
+      }
+    }
+  },
+  "Outputs": {
+    "ReaderFunctionArn": {
+      "Value": { "Fn::GetAtt": [ "ReaderFunction", "Arn" ] }
+    },
+    "ReaderFunctionUrl": {
+      "Value": { "Fn::GetAtt": [ "ReaderFunctionUrl", "FunctionUrl" ] }
+    },
+    "ReaderLogGroupName": {
+      "Value": "/aws/lambda/s04-498-reader"
+    },
+    "AppLogGroupName": {
+      "Value": "/aws/lambda/s04-498-app"
+    }
+  }
+}

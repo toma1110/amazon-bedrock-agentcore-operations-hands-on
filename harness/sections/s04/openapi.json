@@ -1,0 +1,71 @@
+{
+  "openapi": "3.0.1",
+  "info": {
+    "title": "S04 Issue 498 synthetic request log reader",
+    "version": "1.0.0",
+    "description": "Read one synthetic sample-app request completion event. No write operations."
+  },
+  "servers": [
+    { "url": "https://<READER_FUNCTION_URL_HOST>" }
+  ],
+  "paths": {
+    "/": {
+      "get": {
+        "operationId": "read_request_log",
+        "summary": "Read one synthetic app request log",
+        "description": "Returns matching request_complete events for one request ID within a bounded UTC epoch-millisecond interval.",
+        "parameters": [
+          {
+            "name": "request_id",
+            "in": "query",
+            "required": true,
+            "schema": { "type": "string", "minLength": 36, "maxLength": 36, "pattern": "^[0-9a-fA-F-]{36}$" }
+          },
+          {
+            "name": "start_time_ms",
+            "in": "query",
+            "required": true,
+            "schema": { "type": "integer", "minimum": 0 }
+          },
+          {
+            "name": "end_time_ms",
+            "in": "query",
+            "required": true,
+            "schema": { "type": "integer", "minimum": 0 }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Matching completion event(s), limited to the configured sample app log group.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["requestId", "startTimeMs", "endTimeMs", "events"],
+                  "properties": {
+                    "requestId": { "type": "string" },
+                    "startTimeMs": { "type": "integer" },
+                    "endTimeMs": { "type": "integer" },
+                    "events": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "timestamp": { "type": "integer" },
+                          "message": { "type": "string" },
+                          "logStreamName": { "type": "string" }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "description": "Invalid request ID or time window." },
+          "502": { "description": "Log service call failed." }
+        }
+      }
+    }
+  }
+}
