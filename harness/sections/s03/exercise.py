@@ -106,6 +106,8 @@ def check_sdk(c: dict[str, Any]) -> None:
         available = set(c[service].meta.service_model.operation_names)
         missing.extend(f"{service}.{op}" for op in operations if op not in available)
     shapes = {
+        ("s3", "PutObject"): {"IfNoneMatch"},
+        ("s3", "DeleteObject"): {"IfMatch"},
         ("bedrock-agentcore-control", "CreateHarness"): {"harnessName", "executionRoleArn", "model", "tools", "allowedTools", "memory", "clientToken", "tags"},
         ("bedrock-agentcore-control", "CreateAgentRuntime"): {"agentRuntimeName", "agentRuntimeArtifact", "roleArn", "platformVersion", "filesystemConfigurations", "lifecycleConfiguration", "clientToken"},
         ("bedrock-agentcore-control", "GetAgentRuntime"): {"agentRuntimeId"},
@@ -182,6 +184,27 @@ def identity(c: dict[str, Any], account: str, caller: str) -> None:
     actual = c["sts"].get_caller_identity()
     if actual.get("Account") != account or actual.get("Arn") != caller:
         raise Stop("Caller identity differs from the stated preflight; stop before changes")
+
+
+def start_state(args: argparse.Namespace) -> dict[str, Any]:
+    return {"region": REGION, "account_id": args.expected_account, "run_id": uuid.uuid4().hex,
+            "caller_sha256": hashlib.sha256(args.expected_caller_arn.encode()).hexdigest()}
+
+
+def checked_state(args: argparse.Namespace, phase: str | None = None, *, cleanup: bool = False) -> dict[str, Any]:
+    state = load()
+    if (state.get("account_id") != args.expected_account or state.get("region") != REGION
+            or state.get("caller_sha256") != hashlib.sha256(args.expected_caller_arn.encode()).hexdigest()
+            or not re.fullmatch(r"[0-9a-f]{32}", str(state.get("run_id", "")))):
+        raise Stop("Missing, old, or different account/Region/caller state; use the original folder and reconcile")
+    if phase:
+        key = "phase_a_started" if phase == "harness" else "runtime_started"
+        if state.get(key) is not True or state.get(f"{phase}_cleanup_complete"):
+            raise Stop(f"No active {phase} exercise in this folder; do not repeat completed cleanup")
+        if not cleanup and (state.get(f"{phase}_delete_started") or
+                            (phase == "runtime" and (state.get("marker_clear_started") or state.get("markers_cleared")))):
+            raise Stop(f"{phase} cleanup already started; do not resume creation or invoke")
+    return state
 
 
 def _not_found(exc: ClientError) -> bool:
@@ -310,44 +333,96 @@ def role_documents(account: str, *, app: bool) -> tuple[dict[str, Any], dict[str
     return trust, policy
 
 
-def prepare_role(c: dict[str, Any], account: str, *, app: bool) -> str:
+def prepare_role(c: dict[str, Any], state: dict[str, Any], *, app: bool) -> str:
+    key = "app_role" if app else "harness_role"
     name, policy_name = (APP_ROLE, APP_POLICY) if app else (HARNESS_ROLE, HARNESS_POLICY)
-    trust, policy = role_documents(account, app=app)
+    trust, policy = role_documents(state["account_id"], app=app)
     description = "Temporary S03 fixed-path Runtime exercise role" if app else "Temporary S03 Harness lesson role"
-    tags = [{"Key": "Exercise", "Value": "UdemySZeroThreeRuntimeLesson"}, {"Key": "Purpose", "Value": "S03 private candidate"}]
-    try:
-        c["iam"].create_role(RoleName=name, Description=description,
-                             AssumeRolePolicyDocument=json.dumps(trust), Tags=tags)
-    except ClientError as exc:
-        raise Stop(f"CreateRole({name}) returned {exc.response.get('Error', {}).get('Code')}; inspect before retry") from None
-    arn = f"arn:aws:iam::{account}:role/{name}"
-    try:
-        c["iam"].put_role_policy(RoleName=name, PolicyName=policy_name, PolicyDocument=json.dumps(policy))
-    except ClientError as exc:
-        raise Stop(f"PutRolePolicy({name}) returned {exc.response.get('Error', {}).get('Code')}; preserve local state") from None
-    verify_role(c["iam"], name, arn, trust, policy_name, policy)
-    return arn
+    tags = [{"Key": "Exercise", "Value": HARNESS_NAME}, {"Key": "Purpose", "Value": "S03 private candidate"},
+            {"Key": "RunId", "Value": state["run_id"]}]
+    iam = c["iam"]
+    created = iam.create_role(RoleName=name, Description=description,
+                              AssumeRolePolicyDocument=json.dumps(trust), Tags=tags)["Role"]
+    role_id = created.get("RoleId")
+    if not isinstance(role_id, str) or not role_id.strip() or created.get("Arn") != state[key + "_arn"]:
+        raise Stop("CreateRole response lacks the expected ARN or unique RoleId; do not adopt a role")
+    state[key + "_id"] = role_id
+    save(state)
+    # Only repeat reads while the new role or policy propagates. Never repeat the writes.
+    for attempt in range(7):
+        try:
+            _role_identity(iam, state, key)
+            break
+        except ClientError as exc:
+            if attempt == 6 or exc.response["Error"]["Code"] != "NoSuchEntity":
+                raise
+            time.sleep(5)
+    iam.put_role_policy(RoleName=name, PolicyName=policy_name, PolicyDocument=json.dumps(policy))
+    print("Waiting 30 seconds for the dedicated role and policy to propagate before creation.")
+    time.sleep(30)
+    verify_role(iam, state, app=app)
+    return state[key + "_arn"]
 
 
-def verify_role(iam: Any, name: str, arn: str, trust: dict[str, Any],
-                policy_name: str, policy: dict[str, Any], *, allow_missing: bool = False) -> None:
+def _role_identity(iam: Any, state: dict[str, Any], key: str) -> dict[str, Any]:
+    name = APP_ROLE if key == "app_role" else HARNESS_ROLE
+    arn = f"arn:aws:iam::{state['account_id']}:role/{name}"
+    role_id = state.get(key + "_id")
+    if (not isinstance(role_id, str) or not role_id.strip() or state.get(key) != name
+            or state.get(key + "_arn") != arn):
+        raise Stop("Missing original role identity; do not adopt an existing role")
     role = iam.get_role(RoleName=name)["Role"]
+    if role.get("Arn") != arn or role.get("RoleId") != role_id:
+        raise Stop("Role ARN or unique RoleId changed; no change to the replacement role")
+    return role
+
+
+def verify_role(iam: Any, state: dict[str, Any], *, app: bool, allow_missing: bool = False) -> bool:
+    key = "app_role" if app else "harness_role"
+    name, policy_name = (APP_ROLE, APP_POLICY) if app else (HARNESS_ROLE, HARNESS_POLICY)
+    trust, policy = role_documents(state["account_id"], app=app)
+    role = _role_identity(iam, state, key)
     tags = {t["Key"]: t["Value"] for t in iam.list_role_tags(RoleName=name).get("Tags", [])}
-    if (role.get("Arn") != arn or tags.get("Exercise") != "UdemySZeroThreeRuntimeLesson"
-            or tags.get("Purpose") != "S03 private candidate"):
-        raise Stop(f"Role {name} ARN or ownership tag does not match this exercise")
+    if (tags.get("Exercise") != HARNESS_NAME
+            or tags.get("Purpose") != "S03 private candidate" or tags.get("RunId") != state["run_id"]):
+        raise Stop(f"Role {name} does not belong to this run")
     if canonical(role.get("AssumeRolePolicyDocument")) != canonical(trust):
         raise Stop(f"Role {name} trust policy differs; no cleanup or use")
     if iam.list_attached_role_policies(RoleName=name).get("AttachedPolicies"):
         raise Stop(f"Role {name} has unexpected attached managed policies")
-    names = iam.list_role_policies(RoleName=name).get("PolicyNames", [])
+    names = iam.list_role_policies(RoleName=name).get("PolicyNames")
     if names == [] and allow_missing:
-        return
+        return False
     if names != [policy_name]:
         raise Stop(f"Role {name} has unexpected inline policy names")
     actual = iam.get_role_policy(RoleName=name, PolicyName=policy_name)["PolicyDocument"]
     if canonical(actual) != canonical(policy):
         raise Stop(f"Role {name} inline policy differs from this exercise")
+    return True
+
+
+def cleanup_role(c: dict[str, Any], state: dict[str, Any], *, app: bool) -> None:
+    iam = c["iam"]
+    key = "app_role" if app else "harness_role"
+    name, policy = (APP_ROLE, APP_POLICY) if app else (HARNESS_ROLE, HARNESS_POLICY)
+    try:
+        iam.get_role(RoleName=name)
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] == "NoSuchEntity":
+            return
+        raise
+    if verify_role(iam, state, app=app, allow_missing=True):
+        _role_identity(iam, state, key)
+        iam.delete_role_policy(RoleName=name, PolicyName=policy)
+    _role_identity(iam, state, key)
+    iam.delete_role(RoleName=name)
+    try:
+        iam.get_role(RoleName=name)
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] == "NoSuchEntity":
+            return
+        raise
+    raise Stop("Role remains after delete; reconcile read-only")
 
 
 def _token() -> str:
@@ -368,6 +443,44 @@ def harness_request(role_arn: str, token: str) -> dict[str, Any]:
     }
 
 
+def _target_receipt(state: dict[str, Any], phase: str) -> str:
+    role_key = "app_role_id" if phase == "runtime" else "harness_role_id"
+    fields = [state.get(k) for k in ("run_id", role_key, phase + "_id", phase + "_arn")]
+    if not all(isinstance(value, str) and value for value in fields):
+        raise Stop("Missing original target ID, ARN, or role identity; reconcile read-only")
+    return hashlib.sha256(canonical(fields).encode()).hexdigest()
+
+
+def _check_target(state: dict[str, Any], phase: str, current: dict[str, Any] | None = None) -> None:
+    if state.get(phase + "_receipt") != _target_receipt(state, phase):
+        raise Stop(f"Saved {phase} identity differs from the creation receipt")
+    if current is not None:
+        if phase == "runtime":
+            if current.get("agentRuntimeVersion") != state.get("runtime_version"):
+                raise Stop("Runtime version changed; do not use or delete it")
+            actual = (current.get("agentRuntimeId"), current.get("agentRuntimeArn"),
+                      current.get("agentRuntimeName"), current.get("roleArn"))
+            expected = (state["runtime_id"], state["runtime_arn"], APP_RUNTIME, state["app_role_arn"])
+        else:
+            actual = (current.get("harnessId"), current.get("arn"),
+                      current.get("harnessName"), current.get("executionRoleArn"))
+            expected = (state["harness_id"], state["harness_arn"], HARNESS_NAME, state["harness_role_arn"])
+        if actual != expected:
+            raise Stop(f"{phase} readback differs from the saved target; no change")
+
+
+def _managed_runtime(state: dict[str, Any], harness: dict[str, Any]) -> str:
+    _check_target(state, "harness", harness)
+    runtime_id = harness.get("environment", {}).get("agentCoreRuntimeEnvironment", {}).get("agentRuntimeId")
+    if (not runtime_id or not runtime_id.startswith(f"harness_{HARNESS_NAME}-")
+            or state.get("managed_runtime_id", runtime_id) != runtime_id):
+        raise Stop("Unexpected managed Runtime identity; preserve resources")
+    state["managed_runtime_id"] = runtime_id
+    state["managed_runtime_receipt"] = hashlib.sha256(
+        canonical([state["harness_receipt"], runtime_id]).encode()).hexdigest()
+    return runtime_id
+
+
 def _finish_setup_harness(state: dict[str, Any], c: dict[str, Any], role_arn: str) -> None:
     request = harness_request(role_arn, state["harness_token"])
     state["harness_request_fingerprint"] = hashlib.sha256(canonical(request).encode()).hexdigest().upper()
@@ -384,13 +497,7 @@ def _finish_setup_harness(state: dict[str, Any], c: dict[str, Any], role_arn: st
             raise Stop("Harness did not become READY in 15 minutes; preserve state and reconcile")
         time.sleep(10)
     _verify_harness(harness, role_arn)
-    env = harness.get("environment", {}).get("agentCoreRuntimeEnvironment", {})
-    runtime_id = env.get("agentRuntimeId")
-    if not runtime_id:
-        raise Stop("GetHarness did not return environment.agentCoreRuntimeEnvironment.agentRuntimeId; retain resources and report")
-    if not runtime_id.startswith(f"harness_{HARNESS_NAME}-"):
-        raise Stop("GetHarness returned an unexpected managed Runtime ID; no Runtime call")
-    state["managed_runtime_id"] = runtime_id
+    runtime_id = _managed_runtime(state, harness)
     state["harness_version"] = harness.get("harnessVersion")
     state["harness_arn"] = harness.get("arn")
     save(state)
@@ -433,7 +540,7 @@ def _list_exact_harnesses(control: Any) -> list[dict[str, Any]]:
 
 def resume_setup_harness(args: argparse.Namespace, c: dict[str, Any]) -> None:
     """One explicitly authorized, same-token recovery for an ambiguous create."""
-    state = load()
+    state = checked_state(args, "harness")
     check_sdk(c)
     identity(c, args.expected_account, args.expected_caller_arn)
     if (state.get("region") != REGION or state.get("account_id") != args.expected_account
@@ -448,8 +555,7 @@ def resume_setup_harness(args: argparse.Namespace, c: dict[str, Any]) -> None:
     if (canonical(state.get("harness_role_trust")) != canonical(expected_trust)
             or canonical(state.get("harness_role_policy")) != canonical(expected_policy)):
         raise Stop("Saved Harness role documents differ from this candidate; no resume")
-    verify_role(c["iam"], HARNESS_ROLE, role_arn, expected_trust,
-                HARNESS_POLICY, expected_policy)
+    verify_role(c["iam"], state, app=False)
     request = harness_request(role_arn, token)
     fingerprint = hashlib.sha256(canonical(request).encode()).hexdigest().upper()
     if state.get("harness_request_fingerprint") != fingerprint:
@@ -461,22 +567,9 @@ def resume_setup_harness(args: argparse.Namespace, c: dict[str, Any]) -> None:
         raise Stop("Multiple exact-name Harnesses found; do not adopt or create")
     if matches:
         harness_id = matches[0].get("harnessId")
-        if state.get("harness_id") and state["harness_id"] != harness_id:
+        _check_target(state, "harness")
+        if state["harness_id"] != harness_id:
             raise Stop("Listed Harness ID differs from saved ownership state; no adoption")
-        harness = control.get_harness(harnessId=harness_id)["harness"]
-        _verify_harness(harness, role_arn)
-        runtime_id = harness.get("environment", {}).get("agentCoreRuntimeEnvironment", {}).get("agentRuntimeId")
-        if runtime_id and not runtime_id.startswith(f"harness_{HARNESS_NAME}-"):
-            raise Stop("Owned Harness has an unexpected managed Runtime ID; retain and reconcile")
-        if state.get("managed_runtime_id") and runtime_id and state["managed_runtime_id"] != runtime_id:
-            raise Stop("Listed Harness managed Runtime differs from saved state; no adoption")
-        state["harness_id"] = harness_id
-        state["harness_arn"] = harness.get("arn")
-        if runtime_id:
-            state["managed_runtime_id"] = runtime_id
-        state["harness_version"] = harness.get("harnessVersion")
-        save(state)
-        print("Adopted the exact compatible Harness after read-only ownership checks; no CreateHarness call was made.")
     else:
         if state.get("harness_id"):
             raise Stop("Saved accepted Harness ID is absent from exact-name listing; do not create")
@@ -496,6 +589,7 @@ def resume_setup_harness(args: argparse.Namespace, c: dict[str, Any]) -> None:
             raise Stop("Resume CreateHarness returned no Harness ID; read-only reconcile, do not replay")
         state["harness_id"] = created["harnessId"]
         state["harness_arn"] = created.get("arn")
+        state["harness_receipt"] = _target_receipt(state, "harness")
         save(state)
     _finish_setup_harness(state, c, role_arn)
 
@@ -505,7 +599,7 @@ def setup_harness(args: argparse.Namespace, c: dict[str, Any]) -> None:
         resume_setup_harness(args, c)
         return
     preflight(args, c)
-    state = {"region": REGION, "account_id": args.expected_account,
+    state = {**start_state(args),
              "harness_name": HARNESS_NAME, "harness_role": HARNESS_ROLE,
              "harness_token": _token(), "phase_a_started": True,
              "harness_role_arn": f"arn:aws:iam::{args.expected_account}:role/{HARNESS_ROLE}"}
@@ -513,7 +607,7 @@ def setup_harness(args: argparse.Namespace, c: dict[str, Any]) -> None:
     if STATE_PATH.exists():
         raise Stop("Local state already exists; inspect/reconcile it before setup")
     save(state)
-    role_arn = prepare_role(c, args.expected_account, app=False)
+    role_arn = prepare_role(c, state, app=False)
     request = harness_request(role_arn, state["harness_token"])
     state["harness_request_fingerprint"] = hashlib.sha256(canonical(request).encode()).hexdigest().upper()
     save(state)
@@ -525,6 +619,7 @@ def setup_harness(args: argparse.Namespace, c: dict[str, Any]) -> None:
         raise Stop(f"CreateHarness returned {exc.response.get('Error', {}).get('Code')}; do not retry; reconcile by exact name") from None
     state["harness_id"] = created["harnessId"]
     state["harness_arn"] = created.get("arn")
+    state["harness_receipt"] = _target_receipt(state, "harness")
     save(state)
     _finish_setup_harness(state, c, role_arn)
 
@@ -635,14 +730,17 @@ def _harness_turn(data: Any, harness_arn: str, session_id: str, question: str,
 
 
 def run_harness(args: argparse.Namespace, c: dict[str, Any]) -> None:
-    state = load()
+    state = checked_state(args, "harness")
     if state.get("account_id") != args.expected_account or state.get("region") != REGION:
         raise Stop("No matching setup state; do not invoke")
     if state.get("harness_call_stage") or state.get("harness_observations"):
         raise Stop("A Harness call was already started; do not rerun; reconcile the recorded session first")
     identity(c, args.expected_account, args.expected_caller_arn)
+    _check_target(state, "harness")
+    verify_role(c["iam"], state, app=False)
     harness = c["bedrock-agentcore-control"].get_harness(harnessId=state["harness_id"])["harness"]
     _verify_harness(harness, state["harness_role_arn"])
+    _managed_runtime(state, harness)
     runtime = c["bedrock-agentcore-control"].get_agent_runtime(agentRuntimeId=state["managed_runtime_id"])
     state["managed_runtime_readback"] = {k: runtime.get(k) for k in (
         "agentRuntimeId", "agentRuntimeArn", "agentRuntimeVersion", "platformVersion", "status", "roleArn")}
@@ -663,6 +761,8 @@ def run_harness(args: argparse.Namespace, c: dict[str, Any]) -> None:
     results = []
     for label, sid, question in turns:
         latest = c["bedrock-agentcore-control"].get_harness(harnessId=state["harness_id"])["harness"]
+        _managed_runtime(state, latest)
+        _role_identity(c["iam"], state, "harness_role")
         _verify_harness(latest, state["harness_role_arn"])
         if latest.get("harnessVersion") != state.get("harness_observed_version"):
             raise Stop("Harness version changed during comparison; stop before another invoke")
@@ -708,17 +808,29 @@ def verify_candidate_zip() -> Path:
     return path
 
 
+def _bucket_tags(state: dict[str, Any]) -> dict[str, str]:
+    return {"Exercise": HARNESS_NAME, "Purpose": "Private S03 candidate artifact", "RunId": state["run_id"]}
+
+
+def _verify_object(state: dict[str, Any], head: dict[str, Any]) -> None:
+    if (state.get("object_uploaded") is not True or state.get("zip_sha256") != EXPECTED_RUNTIME_ZIP_SHA256
+            or not state.get("object_etag") or head.get("ETag") != state["object_etag"]
+            or head.get("ContentLength") != state.get("zip_size")
+            or head.get("Metadata", {}).get("candidate-sha256") != EXPECTED_RUNTIME_ZIP_SHA256.lower()
+            or head.get("Metadata", {}).get("run-id") != state["run_id"]):
+        raise Stop("Object does not match this run's upload receipt; do not use or delete it")
+
+
 def _create_bucket(c: dict[str, Any], bucket: str, account: str, state: dict[str, Any]) -> None:
     try:
         c["s3"].create_bucket(Bucket=bucket, CreateBucketConfiguration={"LocationConstraint": REGION})
     except ClientError as exc:
         raise Stop(f"CreateBucket returned {exc.response.get('Error', {}).get('Code')}; do not retry; reconcile") from None
-    # Persist the positive CreateBucket receipt before any dependent writes so
-    # cleanup can safely identify an untagged bucket after a later write fails.
+    # Record acceptance before tagging. Cleanup also requires the run-specific tags.
     state["bucket_created"] = True
     save(state)
-    c["s3"].put_bucket_tagging(Bucket=bucket, ExpectedBucketOwner=account, Tagging={"TagSet": [
-        {"Key": "Exercise", "Value": "UdemySZeroThreeRuntimeLesson"}, {"Key": "Purpose", "Value": "Private S03 candidate artifact"}]})
+    tags = [{"Key": key, "Value": value} for key, value in _bucket_tags(state).items()]
+    c["s3"].put_bucket_tagging(Bucket=bucket, ExpectedBucketOwner=account, Tagging={"TagSet": tags})
     c["s3"].put_public_access_block(Bucket=bucket, ExpectedBucketOwner=account, PublicAccessBlockConfiguration={
         "BlockPublicAcls": True, "IgnorePublicAcls": True, "BlockPublicPolicy": True, "RestrictPublicBuckets": True})
     c["s3"].put_bucket_encryption(Bucket=bucket, ExpectedBucketOwner=account, ServerSideEncryptionConfiguration={
@@ -782,6 +894,7 @@ def _finish_runtime_deployment(state: dict[str, Any], c: dict[str, Any], role_ar
         if time.monotonic() >= deadline:
             raise Stop("Runtime did not reach READY within 15 minutes; preserve state and reconcile read-only")
         time.sleep(10)
+    _check_target(state, "runtime", current)
     _verify_runtime_config(control, current, role_arn, state["bucket"])
     fields = {k: current.get(k) for k in ("agentRuntimeId", "agentRuntimeVersion", "agentRuntimeArn", "status",
                                          "platformVersion", "roleArn", "filesystemConfigurations", "lifecycleConfiguration")}
@@ -831,7 +944,7 @@ def _verify_deploy_inputs(state: dict[str, Any], c: dict[str, Any], args: argpar
     if (canonical(state.get("app_role_trust")) != canonical(expected_trust)
             or canonical(state.get("app_role_policy")) != canonical(expected_policy)):
         raise Stop("Saved Runtime role documents differ from this candidate")
-    verify_role(c["iam"], APP_ROLE, role_arn, expected_trust, APP_POLICY, expected_policy)
+    verify_role(c["iam"], state, app=True)
 
     bucket = state["bucket"]
     try:
@@ -845,17 +958,14 @@ def _verify_deploy_inputs(state: dict[str, Any], c: dict[str, Any], args: argpar
         tags = c["s3"].get_bucket_tagging(Bucket=bucket, ExpectedBucketOwner=args.expected_account).get("TagSet", [])
     except ClientError as exc:
         raise Stop(f"Cannot verify artifact bucket ownership tags: {exc.response.get('Error', {}).get('Code')}") from None
-    if {tag["Key"]: tag["Value"] for tag in tags} != {
-            "Exercise": "UdemySZeroThreeRuntimeLesson", "Purpose": "Private S03 candidate artifact"}:
+    if {tag["Key"]: tag["Value"] for tag in tags} != _bucket_tags(state):
         raise Stop("Artifact bucket tags differ from the exact S03 candidate")
     listing = c["s3"].list_objects_v2(Bucket=bucket, ExpectedBucketOwner=args.expected_account, MaxKeys=10)
     keys = [item.get("Key") for item in listing.get("Contents", [])]
     if listing.get("IsTruncated") or keys != [OBJECT_KEY]:
         raise Stop("Artifact bucket must contain exactly the one owned ZIP object")
     head = c["s3"].head_object(Bucket=bucket, Key=OBJECT_KEY, ExpectedBucketOwner=args.expected_account)
-    if (head.get("ContentLength") != state["zip_size"]
-            or head.get("Metadata", {}).get("candidate-sha256") != zip_hash.lower()):
-        raise Stop("Saved S3 object length or candidate SHA metadata does not match")
+    _verify_object(state, head)
     obj = c["s3"].get_object(Bucket=bucket, Key=OBJECT_KEY, ExpectedBucketOwner=args.expected_account)
     if hashlib.sha256(obj["Body"].read()).hexdigest().upper() != zip_hash:
         raise Stop("S3 object bytes differ from the pinned local ZIP")
@@ -864,13 +974,13 @@ def _verify_deploy_inputs(state: dict[str, Any], c: dict[str, Any], args: argpar
 
 def resume_deploy_runtime(args: argparse.Namespace, c: dict[str, Any]) -> None:
     """One explicit same-token recovery for an ambiguous direct-Runtime create."""
-    state = load()
+    state = checked_state(args, "runtime")
     check_sdk(c)
     identity(c, args.expected_account, args.expected_caller_arn)
     zip_path, role_arn, bucket = _verify_deploy_inputs(state, c, args)
     token = state["runtime_token"]
     request = runtime_request(bucket, role_arn, token)
-    if canonical(state.get("runtime_request")) != canonical(request):
+    if not state.get("runtime_create_started") or canonical(state.get("runtime_request")) != canonical(request):
         raise Stop("Saved CreateAgentRuntime request differs from the reconstructed exact candidate")
 
     control = c["bedrock-agentcore-control"]
@@ -879,15 +989,9 @@ def resume_deploy_runtime(args: argparse.Namespace, c: dict[str, Any]) -> None:
         raise Stop("Multiple exact-name Runtimes found; do not adopt or create")
     if matches:
         runtime_id = matches[0].get("agentRuntimeId")
-        if state.get("runtime_id") and state["runtime_id"] != runtime_id:
+        _check_target(state, "runtime")
+        if state["runtime_id"] != runtime_id:
             raise Stop("Listed Runtime ID differs from saved ownership state; no adoption")
-        runtime = control.get_agent_runtime(agentRuntimeId=runtime_id)
-        _verify_runtime_config(control, runtime, role_arn, bucket)
-        state["runtime_id"] = runtime_id
-        state["runtime_arn"] = runtime.get("agentRuntimeArn")
-        state["runtime_version"] = runtime.get("agentRuntimeVersion")
-        save(state)
-        print("Adopted the exact compatible Runtime after read-only ownership checks; no CreateAgentRuntime call was made.")
     else:
         if state.get("runtime_id"):
             raise Stop("Saved accepted Runtime ID is absent from exact-name listing; do not create")
@@ -908,6 +1012,7 @@ def resume_deploy_runtime(args: argparse.Namespace, c: dict[str, Any]) -> None:
         state["runtime_id"] = created["agentRuntimeId"]
         state["runtime_arn"] = created.get("agentRuntimeArn")
         state["runtime_version"] = created.get("agentRuntimeVersion")
+        state["runtime_receipt"] = _target_receipt(state, "runtime")
         save(state)
     _finish_runtime_deployment(state, c, role_arn)
 
@@ -916,7 +1021,7 @@ def deploy_runtime(args: argparse.Namespace, c: dict[str, Any]) -> None:
     if args.resume_idempotent:
         resume_deploy_runtime(args, c)
         return
-    state = load()
+    state = checked_state(args) if STATE_PATH.exists() else start_state(args)
     if state.get("runtime_started"):
         raise Stop("Runtime deployment was already started; inspect read-only state before any continuation")
     check_sdk(c)
@@ -924,7 +1029,7 @@ def deploy_runtime(args: argparse.Namespace, c: dict[str, Any]) -> None:
     ensure_runtime_targets_absent(c, args.expected_account)
     zip_path = verify_candidate_zip()
     bucket = bucket_name(args.expected_account)
-    state.update({"region": REGION, "account_id": args.expected_account, "runtime_name": APP_RUNTIME,
+    state.update({"runtime_name": APP_RUNTIME,
                   "app_role": APP_ROLE, "bucket": bucket, "object_key": OBJECT_KEY,
                   "zip_sha256": sha(zip_path), "zip_size": zip_path.stat().st_size,
                   "runtime_token": _token(), "runtime_started": True})
@@ -935,17 +1040,19 @@ def deploy_runtime(args: argparse.Namespace, c: dict[str, Any]) -> None:
     state["object_upload_started"] = True
     save(state)
     try:
-        c["s3"].put_object(Bucket=bucket, Key=OBJECT_KEY, Body=zip_path.read_bytes(),
-                           ContentType="application/zip", ExpectedBucketOwner=args.expected_account,
-                           Metadata={"candidate-sha256": state["zip_sha256"].lower()})
+        receipt = c["s3"].put_object(
+            Bucket=bucket, Key=OBJECT_KEY, Body=zip_path.read_bytes(), IfNoneMatch="*",
+            ContentType="application/zip", ExpectedBucketOwner=args.expected_account,
+            Metadata={"candidate-sha256": state["zip_sha256"].lower(), "run-id": state["run_id"]})
     except ClientError as exc:
         raise Stop(f"PutObject returned {exc.response.get('Error', {}).get('Code')}; preserve state and reconcile") from None
+    state["object_etag"] = receipt.get("ETag")
+    if not state["object_etag"]:
+        raise Stop("No upload receipt ETag; preserve the bucket and reconcile")
     state["object_uploaded"] = True
     save(state)
     head = c["s3"].head_object(Bucket=bucket, Key=OBJECT_KEY, ExpectedBucketOwner=args.expected_account)
-    if (head.get("ContentLength") != state["zip_size"]
-            or head.get("Metadata", {}).get("candidate-sha256") != state["zip_sha256"].lower()):
-        raise Stop("S3 object size/hash metadata readback does not match the exact local ZIP")
+    _verify_object(state, head)
     try:
         obj = c["s3"].get_object(Bucket=bucket, Key=OBJECT_KEY, ExpectedBucketOwner=args.expected_account)
         downloaded = obj["Body"].read()
@@ -957,7 +1064,7 @@ def deploy_runtime(args: argparse.Namespace, c: dict[str, Any]) -> None:
     state["app_role_arn"] = role_arn
     state["app_role_trust"], state["app_role_policy"] = role_documents(args.expected_account, app=True)
     save(state)
-    role_arn = prepare_role(c, args.expected_account, app=True)
+    role_arn = prepare_role(c, state, app=True)
     request = runtime_request(bucket, role_arn, state["runtime_token"])
     state["runtime_request"] = request
     save(state)
@@ -973,11 +1080,26 @@ def deploy_runtime(args: argparse.Namespace, c: dict[str, Any]) -> None:
     state["runtime_id"] = created["agentRuntimeId"]
     state["runtime_arn"] = created["agentRuntimeArn"]
     state["runtime_version"] = created.get("agentRuntimeVersion")
+    state["runtime_receipt"] = _target_receipt(state, "runtime")
     save(state)
     _finish_runtime_deployment(state, c, role_arn)
 
 
+def _session_receipt(state: dict[str, Any], session_id: str) -> str:
+    return hashlib.sha256(canonical([state["runtime_receipt"], session_id]).encode()).hexdigest()
+
+
 def invoke_app(c: dict[str, Any], state: dict[str, Any], action: str, session_id: str) -> dict[str, Any]:
+    _check_target(state, "runtime")
+    if session_id != state.get("storage_session_id") or state.get("session_receipt") != _session_receipt(state, session_id):
+        raise Stop("Storage session does not match the original Runtime; no invocation")
+    control = c["bedrock-agentcore-control"]
+    current = control.get_agent_runtime(agentRuntimeId=state["runtime_id"])
+    _check_target(state, "runtime", current)
+    if current.get("status") != "READY":
+        raise Stop("Runtime is not READY; no invocation")
+    _verify_runtime_config(control, current, state["app_role_arn"], bucket_name(state["account_id"]))
+    _role_identity(c["iam"], state, "app_role")
     payload = json.dumps({"action": action}).encode("utf-8")
     response = c["bedrock-agentcore"].invoke_agent_runtime(
         agentRuntimeArn=state["runtime_arn"], runtimeSessionId=session_id,
@@ -1017,21 +1139,23 @@ def runtime_log_groups(logs: Any, runtime_id: str) -> list[str]:
 
 def delete_runtime_logs(c: dict[str, Any], runtime_id: str) -> None:
     names = runtime_log_groups(c["logs"], runtime_id)
-    for name in names:
-        # The immutable service-generated Runtime ID is unique to this newly
-        # created exact target; no prefix-only account-wide deletion is used.
-        c["logs"].delete_log_group(logGroupName=name)
+    expected = f"/aws/bedrock-agentcore/runtimes/{runtime_id}-DEFAULT"
+    if names not in ([], [expected]):
+        raise Stop("Unexpected log group for this Runtime; preserve all groups for review")
+    if names:
+        c["logs"].delete_log_group(logGroupName=expected)
     remain = runtime_log_groups(c["logs"], runtime_id)
     if remain:
         raise Stop("Runtime-specific log groups remain after delete; read-only reconcile")
 
 
 def run_storage(args: argparse.Namespace, c: dict[str, Any]) -> None:
-    state = load()
+    state = checked_state(args, "runtime")
     identity(c, args.expected_account, args.expected_caller_arn)
     if state.get("account_id") != args.expected_account or not state.get("runtime_id"):
         raise Stop("No matching deployed Runtime state")
     current = c["bedrock-agentcore-control"].get_agent_runtime(agentRuntimeId=state["runtime_id"])
+    _check_target(state, "runtime", current)
     if current.get("status") != "READY" or current.get("platformVersion") != "V2":
         raise Stop("Runtime is not READY on V2; no invocation")
     fs = current.get("filesystemConfigurations", [])
@@ -1041,6 +1165,7 @@ def run_storage(args: argparse.Namespace, c: dict[str, Any]) -> None:
         raise Stop("A storage session was already started; do not repeat its calls")
     sid = "s03-storage-" + uuid.uuid4().hex
     state["storage_session_id"] = sid
+    state["session_receipt"] = _session_receipt(state, sid)
     state["storage_stage"] = "write_started"
     save(state)
     first = invoke_app(c, state, "write", sid)
@@ -1064,7 +1189,7 @@ def run_storage(args: argparse.Namespace, c: dict[str, Any]) -> None:
 
 
 def read_after_idle(args: argparse.Namespace, c: dict[str, Any]) -> None:
-    state = load()
+    state = checked_state(args, "runtime")
     identity(c, args.expected_account, args.expected_caller_arn)
     if state.get("account_id") != args.expected_account or not state.get("storage_session_id"):
         raise Stop("No recorded storage session to resume")
@@ -1101,37 +1226,15 @@ def _wait_absent(getter: Any, key: str, label: str) -> None:
 
 
 def cleanup_harness(args: argparse.Namespace, c: dict[str, Any]) -> None:
-    state = load()
+    state = checked_state(args, "harness", cleanup=True)
     identity(c, args.expected_account, args.expected_caller_arn)
-    if state.get("account_id") != args.expected_account:
-        raise Stop("Harness state does not match expected account")
     control = c["bedrock-agentcore-control"]
+    if state.get("runtime_started") and not state.get("runtime_cleanup_complete"):
+        raise Stop("Finish the direct Runtime cleanup before cleaning up the Harness")
     if state.get("harness_create_started") and not state.get("harness_id"):
-        matches = []
-        token = None
-        while True:
-            req = {"maxResults": 100}
-            if token:
-                req["nextToken"] = token
-            page = control.list_harnesses(**req)
-            matches.extend(x for x in page.get("harnesses", []) if x.get("harnessName") == HARNESS_NAME)
-            token = page.get("nextToken")
-            if not token:
-                break
-        if len(matches) > 1:
-            raise Stop("Multiple exact-name Harnesses found; no cleanup")
-        if matches:
-            candidate = control.get_harness(harnessId=matches[0]["harnessId"])["harness"]
-            if candidate.get("executionRoleArn") != state.get("harness_role_arn"):
-                raise Stop("Exact-name Harness does not use the recorded dedicated role; no cleanup")
-            state["harness_id"] = candidate["harnessId"]
-            state["harness_arn"] = candidate.get("arn")
-            state["managed_runtime_id"] = candidate.get("environment", {}).get("agentCoreRuntimeEnvironment", {}).get("agentRuntimeId")
-            save(state)
-        else:
-            state["harness_absence_confirmed"] = True
-            save(state)
+        raise Stop("No saved CreateHarness ID; never adopt a same-name Harness during cleanup")
     if state.get("harness_id"):
+        _check_target(state, "harness")
         if state.get("harness_delete_started"):
             try:
                 control.get_harness(harnessId=state["harness_id"])
@@ -1142,81 +1245,95 @@ def cleanup_harness(args: argparse.Namespace, c: dict[str, Any]) -> None:
                 raise Stop("Prior Harness deletion is still pending; do not repeat delete")
         else:
             harness = control.get_harness(harnessId=state["harness_id"])["harness"]
-            if harness.get("harnessName") != HARNESS_NAME or harness.get("executionRoleArn") != state.get("harness_role_arn"):
-                raise Stop("Harness ownership readback failed; no delete")
-            managed_runtime_id = (harness.get("environment", {})
-                                  .get("agentCoreRuntimeEnvironment", {}).get("agentRuntimeId"))
-            if not managed_runtime_id:
-                raise Stop("Accepted Harness has no readable managed Runtime ID; retain Harness and role")
-            if (state.get("managed_runtime_id")
-                    and state["managed_runtime_id"] != managed_runtime_id):
-                raise Stop("Harness managed Runtime ID differs from saved ownership state; no delete")
-            state["managed_runtime_id"] = managed_runtime_id
-            save(state)
+            verify_role(c["iam"], state, app=False)
+            _managed_runtime(state, harness)
             state["harness_delete_started"] = True
             state["harness_delete_token"] = _token()
             save(state)
             control.delete_harness(harnessId=state["harness_id"], clientToken=state["harness_delete_token"], deleteManagedMemory=True)
             _wait_absent(control.get_harness, "harnessId", state["harness_id"])
-        if state.get("managed_runtime_id"):
-            _wait_absent(control.get_agent_runtime, "agentRuntimeId", state["managed_runtime_id"])
-            delete_runtime_logs(c, state["managed_runtime_id"])
-        else:
-            raise Stop("Accepted Harness has no saved managed Runtime ID; preserve role and logs for reconciliation")
-    role = state.get("harness_role")
-    if role != HARNESS_ROLE or not state.get("harness_role_arn") or not state.get("harness_role_trust") or not state.get("harness_role_policy"):
-        raise Stop("No exact task-role ownership evidence; retain IAM role")
-    try:
-        c["iam"].get_role(RoleName=HARNESS_ROLE)
-    except ClientError as exc:
-        if not _not_found(exc):
-            raise Stop("Could not read Harness role before cleanup") from None
-    else:
-        verify_role(c["iam"], HARNESS_ROLE, state["harness_role_arn"], state["harness_role_trust"],
-                    HARNESS_POLICY, state["harness_role_policy"], allow_missing=True)
-        c["iam"].delete_role_policy(RoleName=HARNESS_ROLE, PolicyName=HARNESS_POLICY)
-        c["iam"].delete_role(RoleName=HARNESS_ROLE)
-        try:
-            c["iam"].get_role(RoleName=HARNESS_ROLE)
-        except ClientError as exc:
-            if not _not_found(exc):
-                raise Stop("Could not verify Harness role absence") from None
-        else:
-            raise Stop("Harness role remains after delete")
+        managed_id = state.get("managed_runtime_id")
+        if not managed_id or state.get("managed_runtime_receipt") != hashlib.sha256(
+                canonical([state["harness_receipt"], managed_id]).encode()).hexdigest():
+            raise Stop("No matching managed Runtime receipt; retain logs and role")
+        _wait_absent(control.get_agent_runtime, "agentRuntimeId", managed_id)
+        delete_runtime_logs(c, managed_id)
+    if _list_exact_harnesses(control):
+        raise Stop("Same-name Harness remains; preserve the role")
+    cleanup_role(c, state, app=False)
+    state["harness_cleanup_complete"] = True
+    save(state)
     print("Harness, its managed Runtime, exact Runtime-specific logs, and owned execution role are absent.")
 
 
+def _check_bucket(c: dict[str, Any], state: dict[str, Any]) -> bool:
+    bucket, account = state.get("bucket"), state["account_id"]
+    if (bucket != bucket_name(account) or state.get("object_key") != OBJECT_KEY
+            or not state.get("bucket_create_started") or not state.get("bucket_created")):
+        raise Stop("Missing original bucket creation receipt; retain dependencies for review")
+    s3 = c["s3"]
+    try:
+        s3.head_bucket(Bucket=bucket, ExpectedBucketOwner=account)
+    except ClientError as exc:
+        if state.get("bucket_delete_accepted") and _not_found(exc):
+            return False
+        raise Stop("Bucket ownership or prior deletion not confirmed; retain dependencies") from None
+    if state.get("bucket_delete_started"):
+        raise Stop("Prior bucket deletion is pending; do not repeat")
+    location = s3.get_bucket_location(Bucket=bucket, ExpectedBucketOwner=account)
+    tags = s3.get_bucket_tagging(Bucket=bucket, ExpectedBucketOwner=account)["TagSet"]
+    if (location.get("LocationConstraint") != REGION
+            or {t["Key"]: t["Value"] for t in tags} != _bucket_tags(state)):
+        raise Stop("Bucket Region or run-specific tags differ; preserve the bucket")
+    return True
+
+
+def _cleanup_bucket(c: dict[str, Any], state: dict[str, Any]) -> None:
+    if not _check_bucket(c, state):
+        return
+    s3 = c["s3"]
+    target = {"Bucket": state["bucket"], "ExpectedBucketOwner": state["account_id"]}
+    listing = s3.list_objects_v2(**target, MaxKeys=10)
+    keys = [item["Key"] for item in listing.get("Contents", [])]
+    if listing.get("IsTruncated") or keys not in ([], [OBJECT_KEY]):
+        raise Stop("Unexpected objects in the bucket; preserve all objects")
+    if state.get("object_upload_started") and not state.get("object_uploaded"):
+        raise Stop("Missing successful upload receipt; preserve the bucket")
+    if keys:
+        head = s3.head_object(**target, Key=OBJECT_KEY)
+        _verify_object(state, head)
+        if state.get("object_delete_started"):
+            raise Stop("Prior object deletion is pending; do not repeat")
+        state["object_delete_started"] = True
+        save(state)
+        s3.delete_object(**target, Key=OBJECT_KEY, IfMatch=state["object_etag"])
+    try:
+        s3.head_object(**target, Key=OBJECT_KEY)
+    except ClientError as exc:
+        if not _not_found(exc):
+            raise Stop("Object absence could not be confirmed") from None
+    else:
+        raise Stop("Runtime ZIP object remains")
+    listed = s3.list_objects_v2(**target, MaxKeys=10)
+    if listed.get("IsTruncated") or listed.get("Contents"):
+        raise Stop("Artifact bucket is not empty; retain the bucket")
+    _check_bucket(c, state)
+    state["bucket_delete_started"] = True
+    save(state)
+    s3.delete_bucket(**target)
+    state["bucket_delete_accepted"] = True
+    save(state)
+    _check_bucket(c, state)
+
+
 def cleanup_runtime(args: argparse.Namespace, c: dict[str, Any]) -> None:
-    state = load()
+    state = checked_state(args, "runtime", cleanup=True)
     identity(c, args.expected_account, args.expected_caller_arn)
-    if state.get("account_id") != args.expected_account or not state.get("runtime_started"):
-        raise Stop("No matching direct-Runtime operation state; no cleanup")
     control = c["bedrock-agentcore-control"]
-    if not state.get("runtime_id"):
-        matches = []
-        token = None
-        while True:
-            req = {"maxResults": 100}
-            if token:
-                req["nextToken"] = token
-            page = control.list_agent_runtimes(**req)
-            matches.extend(x for x in page.get("agentRuntimes", []) if x.get("agentRuntimeName") == APP_RUNTIME)
-            token = page.get("nextToken")
-            if not token:
-                break
-        if len(matches) > 1:
-            raise Stop("Multiple exact-name direct Runtimes found; no cleanup")
-        if matches:
-            found = control.get_agent_runtime(agentRuntimeId=matches[0]["agentRuntimeId"])
-            if found.get("roleArn") != state.get("app_role_arn"):
-                raise Stop("Found Runtime does not use the recorded dedicated role; no cleanup")
-            state["runtime_id"] = found["agentRuntimeId"]
-            state["runtime_arn"] = found.get("agentRuntimeArn")
-            state["runtime_version"] = found.get("agentRuntimeVersion")
-            save(state)
-        else:
-            state["runtime_absence_confirmed"] = True
-            save(state)
+    if state.get("runtime_create_started") and not state.get("runtime_id"):
+        raise Stop("No saved CreateAgentRuntime ID; never adopt a same-name Runtime during cleanup")
+    if state.get("runtime_id"):
+        _check_target(state, "runtime")
     if not state.get("runtime_id"):
         current = None
     elif state.get("runtime_delete_started"):
@@ -1230,8 +1347,9 @@ def cleanup_runtime(args: argparse.Namespace, c: dict[str, Any]) -> None:
             raise Stop("Prior Runtime deletion is still pending; do not repeat delete")
     else:
         current = c["bedrock-agentcore-control"].get_agent_runtime(agentRuntimeId=state["runtime_id"])
-        if current.get("agentRuntimeName") != APP_RUNTIME or current.get("roleArn") != state.get("app_role_arn"):
-            raise Stop("Runtime name/role ownership check failed; no cleanup")
+        _check_target(state, "runtime", current)
+        _verify_runtime_config(control, current, state["app_role_arn"], bucket_name(state["account_id"]))
+        verify_role(c["iam"], state, app=True)
     if state.get("runtime_delete_started") and not state.get("markers_cleared"):
         raise Stop("Script-initiated Runtime deletion has no saved marker-clear proof; preserve dependencies and reconcile")
     if not state.get("markers_cleared"):
@@ -1247,21 +1365,17 @@ def cleanup_runtime(args: argparse.Namespace, c: dict[str, Any]) -> None:
             state["marker_cleanup_observation"] = "No storage invocation was started; no marker path was written by this exercise"
             save(state)
     if current is not None and not state.get("markers_cleared"):
-        if state.get("storage_session_id"):
-            if state.get("marker_clear_started"):
-                result = invoke_app(c, state, "read", state["storage_session_id"])
-                if result.get("httpStatus") != 200 or result.get("body", {}).get("ephemeral") is not None or result.get("body", {}).get("session_storage") is not None:
-                    raise Stop("Prior marker-clear outcome is unresolved; markers still exist or readback failed")
-            else:
-                state["marker_clear_started"] = True
-                save(state)
-                result = invoke_app(c, state, "clear", state["storage_session_id"])
-            if result.get("httpStatus") != 200 or result.get("body", {}).get("ephemeral") is not None or result.get("body", {}).get("session_storage") is not None:
-                raise Stop("Fixed-path marker removal could not be verified; retain Runtime and bucket")
-        elif state.get("storage_stage"):
-            raise Stop("Storage call state exists without a session ID; retain Runtime and reconcile")
+        # If a prior clear might have reached the service, read only.
+        action = "read" if state.get("marker_clear_started") else "clear"
+        state["marker_clear_started"] = True
+        save(state)
+        result = invoke_app(c, state, action, state["storage_session_id"])
+        body = result.get("body")
+        if (result.get("httpStatus") != 200 or not isinstance(body, dict) or body.get("action") != action
+                or any(key not in body or body[key] is not None for key in ("ephemeral", "session_storage"))):
+            raise Stop("Marker removal could not be verified; retain Runtime and bucket")
         state["markers_cleared"] = True
-        state["marker_cleanup_observation"] = result if state.get("storage_session_id") else "No storage invocation was started; no marker path was written by this exercise"
+        state["marker_cleanup_observation"] = result
         save(state)
     if current is not None:
         token = _token()
@@ -1275,99 +1389,12 @@ def cleanup_runtime(args: argparse.Namespace, c: dict[str, Any]) -> None:
         _wait_absent(c["bedrock-agentcore-control"].get_agent_runtime, "agentRuntimeId", state["runtime_id"])
     if state.get("runtime_id"):
         delete_runtime_logs(c, state["runtime_id"])
-    bucket = state.get("bucket")
-    if bucket != bucket_name(args.expected_account) or state.get("object_key") != OBJECT_KEY:
-        raise Stop("Bucket/object ownership check failed after Runtime deletion")
-    if not state.get("bucket_create_started"):
-        raise Stop("No saved confirmation that this run started creating the exact bucket; retain it for review")
-    try:
-        c["s3"].head_bucket(Bucket=bucket, ExpectedBucketOwner=args.expected_account)
-    except ClientError as exc:
-        status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
-        if not _not_found(exc) and status != 404:
-            raise Stop("Cannot verify the exact expected-account bucket before cleanup") from None
-        bucket_present = False
-    else:
-        bucket_present = True
-    if bucket_present:
-        location = c["s3"].get_bucket_location(Bucket=bucket, ExpectedBucketOwner=args.expected_account).get("LocationConstraint")
-        if location != REGION:
-            raise Stop("Account-derived bucket is in an unexpected Region; no cleanup")
-        try:
-            tags = c["s3"].get_bucket_tagging(Bucket=bucket, ExpectedBucketOwner=args.expected_account).get("TagSet", [])
-        except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") == "NoSuchTagSet":
-                tags = []
-            else:
-                raise Stop("Could not read bucket ownership tags; no cleanup") from None
-        tagged_for_exercise = {t["Key"]: t["Value"] for t in tags}.get("Exercise") == "UdemySZeroThreeRuntimeLesson"
-        if not tagged_for_exercise and not state.get("bucket_created"):
-            raise Stop("Untagged bucket has no saved successful CreateBucket receipt; no cleanup")
-    try:
-        head = c["s3"].head_object(Bucket=bucket, Key=OBJECT_KEY, ExpectedBucketOwner=args.expected_account)
-    except ClientError as exc:
-        if not _not_found(exc):
-            raise Stop("Object absence could not be confirmed") from None
-    else:
-        if (head.get("ContentLength") != state.get("zip_size")
-                or head.get("Metadata", {}).get("candidate-sha256") != str(state.get("zip_sha256", "")).lower()):
-            raise Stop("Object ownership hash/length readback differs; no deletion")
-        if state.get("object_delete_started"):
-            raise Stop("Prior object deletion outcome is unknown; inspect exact object before retry")
-        state["object_delete_started"] = True
-        save(state)
-        c["s3"].delete_object(Bucket=bucket, Key=OBJECT_KEY, ExpectedBucketOwner=args.expected_account)
-        try:
-            c["s3"].head_object(Bucket=bucket, Key=OBJECT_KEY, ExpectedBucketOwner=args.expected_account)
-        except ClientError as exc:
-            if not _not_found(exc):
-                raise Stop("Object absence could not be confirmed") from None
-        else:
-            raise Stop("Runtime ZIP object remains")
-    if bucket_present:
-        listed = c["s3"].list_objects_v2(Bucket=bucket, ExpectedBucketOwner=args.expected_account, MaxKeys=10)
-        keys = [item.get("Key") for item in listed.get("Contents", [])]
-        if keys:
-            raise Stop("Artifact bucket contains additional objects; do not delete the bucket")
-    try:
-        c["s3"].head_bucket(Bucket=bucket, ExpectedBucketOwner=args.expected_account)
-    except ClientError as exc:
-        status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
-        if not _not_found(exc) and status != 404:
-            raise Stop("Bucket absence could not be confirmed") from None
-    else:
-        if state.get("bucket_delete_started"):
-            raise Stop("Prior bucket deletion outcome is unknown; inspect before retry")
-        state["bucket_delete_started"] = True
-        save(state)
-        c["s3"].delete_bucket(Bucket=bucket, ExpectedBucketOwner=args.expected_account)
-        try:
-            c["s3"].head_bucket(Bucket=bucket, ExpectedBucketOwner=args.expected_account)
-        except ClientError as exc:
-            status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
-            if not _not_found(exc) and status != 404:
-                raise Stop("Bucket absence could not be confirmed") from None
-        else:
-            raise Stop("Artifact bucket remains")
-    try:
-        c["iam"].get_role(RoleName=APP_ROLE)
-    except ClientError as exc:
-        if not _not_found(exc):
-            raise Stop("Could not verify Runtime role state") from None
-    else:
-        if not state.get("app_role_trust") or not state.get("app_role_policy") or not state.get("app_role_arn"):
-            raise Stop("Role exists but no exact app-role ownership documents were saved; retain role")
-        verify_role(c["iam"], APP_ROLE, state["app_role_arn"], state["app_role_trust"],
-                    APP_POLICY, state["app_role_policy"], allow_missing=True)
-        c["iam"].delete_role_policy(RoleName=APP_ROLE, PolicyName=APP_POLICY)
-        c["iam"].delete_role(RoleName=APP_ROLE)
-        try:
-            c["iam"].get_role(RoleName=APP_ROLE)
-        except ClientError as exc:
-            if not _not_found(exc):
-                raise Stop("Could not verify Runtime role absence") from None
-        else:
-            raise Stop("Runtime execution role remains")
+    if _list_exact_runtimes(control):
+        raise Stop("Same-name Runtime remains; preserve the bucket and role")
+    _cleanup_bucket(c, state)
+    cleanup_role(c, state, app=True)
+    state["runtime_cleanup_complete"] = True
+    save(state)
     print("Owned Runtime, marker files, Runtime-specific logs, ZIP object, bucket, and execution role are absent.")
     print("Managed session storage can persist for up to 14 idle days after Runtime deletion; deletion is asynchronous provider cleanup.")
 
