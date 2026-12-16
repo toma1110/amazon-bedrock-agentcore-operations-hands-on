@@ -2,7 +2,7 @@
 
 ## どこから始めるか
 
-この実習は第3〜5講で共通です。L02〜L04は第2章の中での講義番号です。手を動かすときは、同じCloudShell端末と作業フォルダーを使い続けてください。
+この実習は第3〜5講で共通です。L02〜L04は第2章の中での講義番号です。手順3で作ったHarnessを手順4で呼び出し、手順6で片付けます。端末を開き直したら、教材を取り直さずに[再開する手順](#第4講のあとで端末を開き直したとき)へ進んでください。
 
 | 講座の講義 | この手順書で行うこと |
 | --- | --- |
@@ -11,9 +11,11 @@
 | 第5講（L04） | 手順4でツールの結果と回答を照合し、手順6で片付けます。 |
 
 - **初めて実習する方**は、第4講や第5講から始める場合も「用意するもの」から読み、教材と実行環境を準備して、手順1から順に進めます。
-- **途中から続ける方**は、完了した操作を繰り返しません。手順2まで終えたら手順3へ、手順3でHarnessが `READY` になり設定が一致したら手順4へ進みます。`invoke` コマンドは1回だけ実行します。質問の送信とツール結果の返送は、その中で実習プログラムが行います。
+- **同じ端末で続ける方**は、完了した操作を繰り返しません。手順2まで終えたら手順3へ、手順3でHarnessが `READY` になり設定が一致したら手順4へ進みます。`invoke` コマンドは1回だけ実行します。質問の送信とツール結果の返送は、その中で実習プログラムが行います。
 - **照合を終えた方**は手順6へ進みます。片付け済みなら削除を繰り返さず、残っているものがないかだけ確認します。
 - **エラーが出たときや、どこまで実行できたか分からないとき**は、再実行せず手順5を確認してください。
+
+作業を中断する予定なら、教材の準備前に区切るか、作った分を手順6で片付けてください。端末を閉じてもAWSのリソースは消えません。
 
 ## この実習で確かめること
 
@@ -32,7 +34,7 @@
 ## 用意するもの
 
 - 講座用AWSアカウントにサインインできること
-- 東京リージョン（`ap-northeast-1`）のCloudShell
+- 東京リージョン（`ap-northeast-1`）の標準のCloudShell環境。[VPC環境にはホームディレクトリーの永続ストレージがありません](https://docs.aws.amazon.com/cloudshell/latest/userguide/limits.html)
 - CloudShellで使えるAWS CLI、Python 3、`unzip`、`sha256sum`
 - `boto3`と`botocore`。必要なAPIモデルが不足する場合に限り、この手順で作る仮想環境へ固定版`boto3==1.43.69`を導入します
 - `amazon.nova-lite-v1:0`の利用契約・利用資格と、モデル呼び出し権限
@@ -44,15 +46,24 @@
 
 ZIPはCloudShellの中で直接ダウンロードします。PCからのアップロードは不要です。READMEとZIPには同じ`PUBLIC_REF`を使います。初期値は`main`です。講師から固定コミットSHAの案内がある場合は、`main`をそのSHAに置き換えてください。 [ZIPを開く](./s02-harness-exercise.zip)
 
-AWSコンソールで講座用アカウントと東京リージョンを選び、CloudShellを開いて次を実行します。
+AWSコンソールで講座用アカウントと東京リージョンを選び、CloudShellを開きます。以下は初回だけ実行します。前の実習が残っている場合は、新しいフォルダーを作らないでください。
+
+先に次のコマンドだけを実行し、今回の作業フォルダーを作ります。
+
+```bash
+EXERCISE_DIR=$(mktemp -d "$HOME/s02-harness.XXXXXX") && echo "$EXERCISE_DIR"
+```
+
+ホームの下に `s02-harness.` で始まる新しいフォルダーのパスが表示された場合だけ進みます。`No space left on device` などのエラーが出たら、取得や展開をせずに止めます。`df -h "$HOME"` で空き容量を確認し、以前の実習の記録を残したまま空きを確保してから、このフォルダー作成をやり直します。
+
+同じ端末でREADMEとZIPを取得します。
 
 ```bash
 PUBLIC_REF=main
 BASE_URL="https://raw.githubusercontent.com/toma1110/amazon-bedrock-agentcore-operations-hands-on/${PUBLIC_REF}/harness/sections/s02"
-EXERCISE_DIR=$(mktemp -d "$HOME/s02-harness.XXXXXX")
 curl -fL "${BASE_URL}/README.md" -o "$EXERCISE_DIR/s02-README.md"
 curl -fL "${BASE_URL}/s02-harness-exercise.zip" -o "$EXERCISE_DIR/s02-harness-exercise.zip"
-EXPECTED_ARCHIVE_SHA256=7C1502DED306EFC69BAEB8D2E7B6157D8597D27AC8F8F967CE190F638B904484
+EXPECTED_ARCHIVE_SHA256=28DC3FFCE8E59000444FE27A1148E126E0AAB624B30F9C58CCBE8217FBD1AFFF
 printf '%s  %s\n' "$EXPECTED_ARCHIVE_SHA256" "$EXERCISE_DIR/s02-harness-exercise.zip" | sha256sum -c -
 ```
 
@@ -62,6 +73,7 @@ printf '%s  %s\n' "$EXPECTED_ARCHIVE_SHA256" "$EXERCISE_DIR/s02-harness-exercise
 mkdir "$EXERCISE_DIR/exercise"
 unzip -q "$EXERCISE_DIR/s02-harness-exercise.zip" -d "$EXERCISE_DIR/exercise"
 cd "$EXERCISE_DIR/exercise"
+pwd
 sha256sum exercise.py execution-role-trust.json execution-role-policy.json
 ```
 
@@ -69,11 +81,13 @@ sha256sum exercise.py execution-role-trust.json execution-role-policy.json
 
 | ファイル | SHA-256 |
 | --- | --- |
-| `exercise.py` | `F8F0E1F8A4D1FBCE82AB4096227F7344A8FAD5927CD645F1746AD65EA7A3007D` |
+| `exercise.py` | `F9280A16B1A3C2E60551B62D6A908E5EF86A753D615FE80013EE59CF17E897E4` |
 | `execution-role-trust.json` | `57B29E00444B97980066CFDB60995AD8F9EC63AEA0188E07802DF4AB57BE8138` |
 | `execution-role-policy.json` | `E2FA41B6EFB4C79A7836731755ED4CE5CE0A3504D769EA9C04975F9202461F29` |
 
 不一致、ファイル不足、予期しないファイルがあれば続行しません。
+
+`pwd` で表示した、末尾が `/exercise` のパスを自分の手元に控えます。端末を開き直すときに必要です。
 
 ## PythonとSDKを確認する
 
@@ -138,6 +152,11 @@ aws bedrock get-foundation-model-availability --region ap-northeast-1 --model-id
 
 ```bash
 python3 exercise.py preflight "${COMMON_ARGS[@]}"
+```
+
+利用条件と事前確認の両方に問題がなければ、初回だけ質問を送ります。
+
+```bash
 python3 exercise.py baseline "${COMMON_ARGS[@]}"
 ```
 
@@ -149,6 +168,11 @@ python3 exercise.py baseline "${COMMON_ARGS[@]}"
 
 ```bash
 python3 exercise.py prepare-role "${COMMON_ARGS[@]}"
+```
+
+専用ロールとポリシーの確認が終わったら、次に進みます。すでに同名のロールがあっても、今回の作成時に保存したロール固有のIDと一致しなければ使えません。名前の競合や確認エラーが出た場合は、作成も削除もせず手順5へ進んでください。
+
+```bash
 python3 exercise.py create "${COMMON_ARGS[@]}"
 ```
 
@@ -161,6 +185,44 @@ python3 exercise.py create "${COMMON_ARGS[@]}"
 - Memoryが省略でなく明示的に無効である。
 
 設定が一致しない、読み戻せない、Harnessが`READY`にならない場合は呼び出しへ進みません。指示は応答方針、`allowedTools`はHarnessが使えるツール、IAMロールはAWS APIの認可を定めます。それぞれ別に確認します。
+
+## 第4講のあとで端末を開き直したとき
+
+**同じ端末で作業中なら、この節は飛ばします。** 別の端末で処理が続いている間は、その結果を待ちます。複数の端末から同じ実習を同時に操作しないでください。 第4講の作成を終えていた方は、同じアカウントと利用者で東京の同じCloudShell環境を開きます。片付けが済んでいる場合は手順1でアカウントを確認し、手順6の残存確認だけを行います。
+
+1. 最初に `pwd` で控えたパス（末尾の `/exercise` まで）を入力し、前回の作業フォルダーに戻ります。新しいフォルダーには作成時の記録がありません。
+
+```bash
+read -r -p '前回控えた作業フォルダーのパスを入力してください ' WORK_DIR
+cd -- "$WORK_DIR" && pwd && ls -l exercise.py exercise-state.json
+```
+
+表示が控えと違う、どちらかのファイルがない、どのフォルダーか分からない場合は、ここで止めます。ファイルのコピーや書き換えはせず、手順5を確認してください。旧版で始めた場合も、新版を上書きしたり、記録にないロールのIDを後から書き足したりせず、元のファイルを保持して実習の管理者に相談してください。
+
+2. 初回に仮想環境を使った方だけ `source ../.venv/bin/activate` で元の環境を有効にします。**手順1を最後まで**行い、今の端末で `COMMON_ARGS` を設定します。手順2からは次の事前確認だけを実行します。
+
+```bash
+python3 exercise.py preflight "${COMMON_ARGS[@]}"
+```
+
+3. 事前確認が通ったら、次のコマンドで作業の進み具合だけを表示します。事前確認だけでは、前回の処理がどこまで進んだかは分かりません。
+
+```bash
+python3 - <<'PY'
+import json
+from pathlib import Path
+state = json.loads(Path("exercise-state.json").read_text())
+print("作成", state.get("create_status", "記録なし"))
+print("呼び出し", state.get("harness_run", {}).get("stage", "記録なし"))
+print("削除開始", bool(state.get("harness_delete_started") or state.get("harness_deleted") or state.get("role_deleted")))
+PY
+```
+
+| 前回の操作と表示が一致した場合 | 次に行うこと |
+| --- | --- |
+| 設定の照合を終え、作成 `ready`、呼び出し「記録なし」、削除開始 `False` | 初めて呼び出すなら手順4へ。片付けだけなら、呼び出さずに手順6へ。 |
+| 作成 `ready`、呼び出し `complete`、削除開始 `False` | 呼び出しは終わっています。再送せず手順6へ。 |
+| それ以外、エラー、前回の記録と違う場合 | 操作を止めて手順5へ。作成や削除を最初からやり直さないでください。 |
 
 ## 4. Harnessの実行とツール結果を照合する（L04）
 
@@ -177,41 +239,48 @@ python3 exercise.py invoke "${COMMON_ARGS[@]}"
 
 結果は教材内に固定した架空データで、実際のAWSや障害の状態を示しません。ツール要求・入力・結果・最終回答が一つの実行に結び付かない場合や、想定外のツールが現れた場合は成功と扱わず停止します。
 
+回答が英語になることもあります。ツールが返した `503` と「同じ時間帯のアプリケーションログで依存先の応答を確認する」の両方が、最終回答にも含まれるかを確かめます。言語や言い回しが違うだけで再送する必要はありません。
+
+照合できたら手順5を飛ばし、手順6で片付けます。
+
 ## 5. エラー時は再送せず状態を確認する
 
-通信エラーやタイムアウトでは、AWS側で処理を受け付けたか分からないことがあります。`baseline`や`invoke`をすぐに再実行しないでください。プログラムは開始済みの呼び出しをローカル状態ファイルへ記録し、重複実行を止めます。
+通信が切れても、AWS側で操作を受け付けていることがあります。`baseline` や `invoke` は繰り返しません。`exercise-state.json` と隠しファイル `.harness-*-token` を元の場所に残してください。内容は共有しません。所有者や実行結果が分からない、作成したロールの固有IDを記録できなかった、必要なトークンがない場合は、手動で補わず実習の管理者に相談します。
 
-Harness作成の応答が不明な場合は、まずCLIの読み取りで完全一致するHarness名と状態を確認します。対象が見つかった場合は削除・再作成・呼び出しをせず、所有確認を担当者に相談してください。対象がなく、同名Harnessが存在しないと確認でき、作成前の状態記録も残っているときだけ、保存済みtokenで安全に再開できます。
+**Harnessの作成中に端末が閉じた場合**は、まず上の再開手順で元のフォルダーと呼び出し元を確認し、作成と削除の表示を読みます。次の作成用コマンドは、呼び出しが「記録なし」で削除開始が `False` の場合に限って使います。
+
+- 作成 `accepted` で今回のHarness IDが保存されている場合は、手順3の `create` だけでそのIDの準備状況を読み直せます。`prepare-role` は実行しません。設定の一致を確認してください。
+- 作成 `started` なら、次の一覧で同名のHarnessがあるか確認します。1件でもあれば、IDを自分で書き込んだり削除したりせず、管理者に相談します。
+
+```bash
+aws bedrock-agentcore-control list-harnesses --region ap-northeast-1 --query "harnesses[?harnessName=='UdemySZeroTwoIssueFourNineThree'].[harnessName,status]" --output table
+```
+
+一覧が正常に取得でき、該当なしで、前回の作成記録とトークンが残っている場合だけ、次のどちらか一方を選びます。一覧の取得エラーは「該当なし」ではありません。
+
+**作成を続ける**場合は、前回と同じトークンで再開します。
 
 ```bash
 python3 exercise.py create "${COMMON_ARGS[@]}" --resume-idempotent
 ```
 
-作成状態が不明なまま片付ける場合、Harnessがないことを読み取りで確認した後に限り、次の確認フラグを使えます。
+**作成を取りやめて片付ける**場合は、Harnessがないことを確認した上で、今回作ったロールを片付けます。その後は手順6の残存確認だけを行います。
 
 ```bash
 python3 exercise.py cleanup "${COMMON_ARGS[@]}" --confirm-no-harness
 ```
 
-削除応答が不明な場合は、状態記録と読み戻しで今回所有するHarness IDを確認した場合だけ、同じ削除の再開フラグを使います。
+**削除の応答が分からない場合**は、保存したIDとAWS上の対象が一致し、今回の所有物だと確認できたときだけ、元の削除トークンで再開します。すでに削除中なら再送しません。
 
 ```bash
 python3 exercise.py cleanup "${COMMON_ARGS[@]}" --resume-delete
 ```
 
-状態・所有・作成時刻を確認できないときは、`exercise-state.json`を消さず担当者へ相談してください。別の演習や利用者のリソースを流用・変更・削除しません。
-
-よくある停止理由：
-
-- **利用資格や権限のエラー**：モデルの利用条件とCloudShell呼び出し元の権限を管理者に確認します。
-- **SDKのAPIモデル不足**：上記の固定版を仮想環境へ入れます。さらに新しいバージョンへ更新しません。
-- **名前の競合、予期しないポリシー**：所有者が今回の演習と確認できない限り停止します。
-- **Harnessが5分以内に準備・削除できない**：再作成や権限拡張をせず、状態を保って担当者に相談します。
-- **ロググループが残る**：Harness Runtime IDと作成時刻で今回の実行分と確認できるものだけを扱います。名前の接頭辞一致だけで削除しません。
+準備や削除が5分で終わらない場合は、何度も実行したり権限を広げたりせず、記録を残して管理者に相談します。
 
 ## 6. 作成したリソースを片付け、残存を確認する
 
-実行結果の照合後、まずHarnessから管理されたRuntimeを読み取りで確認します。通常は、この演習のHarness名に対応するRuntimeが1件表示されます。`list-agent-runtimes`は一覧を読むだけです。このコマンドではリソースを変更・削除しません。
+手順4を終えた場合も、手順3までで片付ける場合も、まずHarnessが管理するRuntimeを確認します。通常は、この演習のHarness名に対応するRuntimeが1件表示されます。`list-agent-runtimes`は一覧を読むだけです。このコマンドではリソースを変更・削除しません。
 
 ```bash
 aws bedrock-agentcore-control list-agent-runtimes --region ap-northeast-1 --query "agentRuntimes[?starts_with(agentRuntimeId, 'harness_UdemySZeroTwoIssueFourNineThree-')].[agentRuntimeName,status]" --output table
@@ -223,7 +292,11 @@ aws bedrock-agentcore-control list-agent-runtimes --region ap-northeast-1 --quer
 python3 exercise.py cleanup "${COMMON_ARGS[@]}"
 ```
 
-Cleanup後に次の読み取りを行います。Harness一覧・Runtime一覧・ロググループ一覧は空、IAMの`get-role`は`NoSuchEntity`であることを確認します。Runtime IDの接頭辞は絞り込みにだけ使い、一覧ではRuntime名と状態だけを表示します。接頭辞だけを根拠に削除しません。出力に含まれるIDやARNを共有しないでください。
+実習プログラムは、保存したHarnessとRuntimeの組み合わせに対して、ロググループの名前がそのRuntimeの `-DEFAULT` まで一致する場合だけ削除します。別の名前も見つかった場合は手動でまとめて削除せず、残っているものを確認して管理者に相談します。
+
+正常終了時には、作業フォルダーの状態ファイルと作成・削除トークンが消えます。ファイルがないだけでは、片付けが済んだかは判断できません。
+
+**残存確認**　次の読み取りを行います。Harness一覧・Runtime一覧・ロググループ一覧は空、IAMの`get-role`は`NoSuchEntity`であることを確認します。Runtime IDの接頭辞は絞り込みにだけ使い、一覧ではRuntime名と状態だけを表示します。接頭辞だけを根拠に削除しません。出力に含まれるIDやARNを共有しないでください。
 
 ```bash
 aws bedrock-agentcore-control list-harnesses --region ap-northeast-1 --query "harnesses[?harnessName=='UdemySZeroTwoIssueFourNineThree'].[harnessName,status]" --output table
