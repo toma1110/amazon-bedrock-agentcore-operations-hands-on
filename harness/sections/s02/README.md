@@ -121,24 +121,30 @@ python3 -c 'import boto3, botocore; print("boto3", boto3.__version__); print("bo
 
 ## 1. アカウント・リージョン・呼び出し元を確認する
 
-画面上で選択したAWSアカウントとリージョンが講座用のものと一致するか確認します。次のコマンドはアカウントIDと呼び出し元ARNだけを端末内で読み取り、画面には表示しません。認証情報や環境変数一覧を表示・共有しないでください。
+画面上で選択したAWSアカウントとリージョンが講座用のものと一致するか確認します。次の1行だけを実行します。入力中の数字は画面に表示されません。認証情報や環境変数一覧を表示・共有しないでください。
 
 ```bash
 read -rs -p '確認済みの講座用AWSアカウントID: ' EXPECTED_ACCOUNT
+```
+
+講座用アカウントIDを12桁で入力し、Enter を押します。プロンプトに戻ってから、次の欄で呼び出し元を照合します。
+
+```bash
 printf '\n'
-read -r CURRENT_ACCOUNT CURRENT_CALLER_ARN < <(aws sts get-caller-identity --query '[Account,Arn]' --output text)
-if [ "$EXPECTED_ACCOUNT" != "$CURRENT_ACCOUNT" ]; then
-  printf '%s\n' 'アカウントが一致しません。実習を中止してください。'
-else
+unset COMMON_ARGS CURRENT_ACCOUNT CURRENT_CALLER_ARN CURRENT_IDENTITY
+if [[ "$EXPECTED_ACCOUNT" =~ ^[0-9]{12}$ ]] && CURRENT_IDENTITY=$(aws sts get-caller-identity --query '[Account,Arn]' --output text); then
+  IFS=$'\t' read -r CURRENT_ACCOUNT CURRENT_CALLER_ARN <<< "$CURRENT_IDENTITY"
+fi
+if [[ "${CURRENT_ACCOUNT:-}" == "$EXPECTED_ACCOUNT" && -n "${CURRENT_CALLER_ARN:-}" && "$EXPECTED_ACCOUNT" =~ ^[0-9]{12}$ ]]; then
+  COMMON_ARGS=(--expected-account "$EXPECTED_ACCOUNT" --expected-caller-arn "$CURRENT_CALLER_ARN")
   printf '%s\n' 'アカウントが一致しました。'
+else
+  unset COMMON_ARGS
+  printf '%s\n' '入力または呼び出し元を確認できません。実習を中止してください。'
 fi
 ```
 
-不一致なら中止します。一致したら現在の呼び出し元を後続コマンドに渡します。
-
-```bash
-COMMON_ARGS=(--expected-account "$EXPECTED_ACCOUNT" --expected-caller-arn "$CURRENT_CALLER_ARN")
-```
+一致しない場合や呼び出し元を取得できない場合は、先へ進まないでください。
 
 アカウントID、ロールARN、Harness IDなど環境固有値を、README・Issue・共有ログへ貼らないでください。画面出力を共有する場合は、環境固有値を伏せます。
 
@@ -190,11 +196,16 @@ python3 exercise.py create "${COMMON_ARGS[@]}"
 
 **同じ端末で作業中なら、この節は飛ばします。** 別の端末で処理が続いている間は、その結果を待ちます。複数の端末から同じ実習を同時に操作しないでください。 第4講の作成を終えていた方は、同じアカウントと利用者で東京の同じCloudShell環境を開きます。片付けが済んでいる場合は手順1でアカウントを確認し、手順6の残存確認だけを行います。
 
-1. 最初に `pwd` で控えたパス（末尾の `/exercise` まで）を入力し、前回の作業フォルダーに戻ります。新しいフォルダーには作成時の記録がありません。
+1. 次の1行だけを実行します。`pwd` で控えたパス（末尾の `/exercise` まで）を入力して前回の作業フォルダーに戻ります。新しいフォルダーには作成時の記録がありません。
 
 ```bash
 read -r -p '前回控えた作業フォルダーのパスを入力してください ' WORK_DIR
-cd -- "$WORK_DIR" && pwd && ls -l exercise.py exercise-state.json
+```
+
+控えたパスを入力して Enter を押します。プロンプトに戻ってから、次の欄で移動先を確認します。
+
+```bash
+[[ -n "$WORK_DIR" ]] && cd -- "$WORK_DIR" && pwd && ls -l exercise.py exercise-state.json
 ```
 
 表示が控えと違う、どちらかのファイルがない、どのフォルダーか分からない場合は、ここで止めます。ファイルのコピーや書き換えはせず、手順5を確認してください。旧版で始めた場合も、新版を上書きしたり、記録にないロールのIDを後から書き足したりせず、元のファイルを保持して実習の管理者に相談してください。
