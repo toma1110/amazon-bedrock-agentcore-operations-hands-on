@@ -176,7 +176,11 @@ python3 exercise.py run-storage \
   --expected-caller-arn "$EXPECTED_CALLER_ARN"
 ```
 
-直後の読み取りで、書き込みと同じセッションID、HTTP 200、両方の保存先にある目印を確かめます。確認できなければ再送せずに止めてください。確認できたら、Runtimeを呼び出さずに90秒以上待ちます。その後、同じセッションIDで一度だけ読み戻します。
+出力の `write`（書き込み）と `same-session-immediate-read`（直後の読み取り）を見比べます。どちらも同じセッションIDで `httpStatus` が `200` になり、`ephemeral`（一時フォルダー）と `session_storage`（保存先）の両方に `"state": "present"` と同じ目印があれば、待機前の比較ができました。
+
+片方でも目印を確認できない場合は、いつ消えたか判断できません。`run-storage` を繰り返したり、次の `read-after-idle` を実行したりせず、作業フォルダーと状態ファイルを残してください。講師には「実習Bの書き込み直後」と、どちらの目印を確認できなかったかだけをお知らせください。IDや状態ファイルは送らないでください。
+
+両方を確認できたら、直後の読み取りからRuntimeを呼び出さずに90秒以上待ち、同じセッションIDで一度だけ読み戻します。
 
 ```bash
 python3 exercise.py read-after-idle \

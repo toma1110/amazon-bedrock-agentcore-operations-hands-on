@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import sys
 import time
@@ -1149,6 +1150,17 @@ def delete_runtime_logs(c: dict[str, Any], runtime_id: str) -> None:
         raise Stop("Runtime-specific log groups remain after delete; read-only reconcile")
 
 
+def _confirmed_markers(observation: dict[str, Any], action: str, session_id: str) -> bool:
+    expected = {"state": "present", "exercise": "s03", "marker": "fixed-synthetic-value-v1"}
+    body = observation.get("body")
+    return (
+        observation.get("requestedSessionId") == observation.get("responseSessionId") == session_id
+        and observation.get("httpStatus") == 200
+        and isinstance(body, dict) and body.get("action") == action
+        and body.get("ephemeral") == expected and body.get("session_storage") == expected
+    )
+
+
 def run_storage(args: argparse.Namespace, c: dict[str, Any]) -> None:
     state = checked_state(args, "runtime")
     identity(c, args.expected_account, args.expected_caller_arn)
@@ -1169,8 +1181,7 @@ def run_storage(args: argparse.Namespace, c: dict[str, Any]) -> None:
     state["storage_stage"] = "write_started"
     save(state)
     first = invoke_app(c, state, "write", sid)
-    expected_mark = {"state": "present", "exercise": "s03", "marker": "fixed-synthetic-value-v1"}
-    if first.get("httpStatus") != 200 or first.get("body", {}).get("ephemeral") != expected_mark or first.get("body", {}).get("session_storage") != expected_mark:
+    if not _confirmed_markers(first, "write", sid):
         state["storage_initial_observations"] = [first]
         save(state)
         raise Stop("Baseline did not confirm both fixed markers; preserve state and stop before idle wait")
@@ -1181,6 +1192,11 @@ def run_storage(args: argparse.Namespace, c: dict[str, Any]) -> None:
     second = invoke_app(c, state, "read", sid)
     print(json.dumps({"step": "same-session-immediate-read", **second}, ensure_ascii=False))
     state["storage_initial_observations"] = [first, second]
+    if not _confirmed_markers(second, "read", sid):
+        state["storage_stage"] = "immediate_read_unconfirmed"
+        save(state)
+        raise Stop("Immediate read did not confirm both fixed markers; keep the state file. "
+                   "Do not repeat run-storage or run read-after-idle. Contact the instructor.")
     state["storage_stage"] = "waiting_for_idle"
     state["idle_wait_seconds"] = 90
     state["idle_started_at_epoch"] = time.time()
@@ -1195,11 +1211,21 @@ def read_after_idle(args: argparse.Namespace, c: dict[str, Any]) -> None:
         raise Stop("No recorded storage session to resume")
     if state.get("storage_after_idle") or state.get("storage_stage") != "waiting_for_idle":
         raise Stop("After-idle read is already started or initial sequence is incomplete; do not repeat")
+    # A previous release could mark incomplete immediate reads as waiting.
+    observations = state.get("storage_initial_observations")
+    if not (isinstance(observations, list) and len(observations) == 2
+            and all(isinstance(obs, dict) and _confirmed_markers(obs, action, state["storage_session_id"])
+                    for obs, action in zip(observations, ("write", "read")))):
+        raise Stop("Saved observations do not confirm both markers before the wait; preserve state and do not retry")
     started = state.get("idle_started_at_epoch")
-    if not isinstance(started, (int, float)) or time.time() - started < 90:
-        remaining = max(0, int(90 - (time.time() - started))) if isinstance(started, (int, float)) else 90
-        raise Stop(f"Wait {remaining} more seconds without invoking this Runtime before the after-idle read")
-    elapsed = round(time.time() - started, 1)
+    if not isinstance(started, (int, float)) or not math.isfinite(started):
+        raise Stop("Idle start time is missing or invalid; preserve state and do not retry")
+    elapsed = time.time() - started
+    if elapsed < 90:
+        remaining = math.ceil(90 - elapsed)
+        unit = "second" if remaining == 1 else "seconds"
+        raise Stop(f"Wait {remaining} more {unit} without invoking this Runtime before the after-idle read")
+    elapsed = round(elapsed, 1)
     state["storage_stage"] = "after_idle_read_started"
     state["after_idle_read_started_at_epoch"] = time.time()
     save(state)
