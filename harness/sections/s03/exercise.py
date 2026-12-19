@@ -1422,7 +1422,8 @@ def cleanup_runtime(args: argparse.Namespace, c: dict[str, Any]) -> None:
     state["runtime_cleanup_complete"] = True
     save(state)
     print("Owned Runtime, marker files, Runtime-specific logs, ZIP object, bucket, and execution role are absent.")
-    print("Managed session storage can persist for up to 14 idle days after Runtime deletion; deletion is asynchronous provider cleanup.")
+    print("The 14-day limit applies to sessions without invocations. No extra wait is required after Runtime deletion. "
+          "This check does not verify when AWS finishes deleting the underlying storage data.")
 
 
 def parser() -> argparse.ArgumentParser:

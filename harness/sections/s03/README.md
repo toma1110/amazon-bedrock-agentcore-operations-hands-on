@@ -230,7 +230,7 @@ python3 exercise.py cleanup-harness \
 
 ### 完了の確認
 
-実習Bの完了メッセージにある `14 idle days` は、[セッションを呼び出さない期間](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-filesystem-configurations.html)を指します。Runtimeを削除した後に14日間待つ必要はありません。AWSが管理するストレージ内部の削除完了は、この手順では確認できません。
+実習Bの完了メッセージにある14日は、[セッションを呼び出さない期間](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-filesystem-configurations.html)を指します。Runtimeを削除した後に14日間待つ必要はありません。AWSが管理するストレージ内部の削除完了は、この手順では確認できません。
 
 どちらの手順でも、途中で停止したり応答が返らなかったりしたら、同じ操作を繰り返さず、次の削除にも進まないでください。両方を実施してBの片付けで止まった場合、Aのリソースも残っている可能性があります。元の作業フォルダーと `exercise-state.json` を保持し、どの手順で止まったかを講師にお知らせください。ファイルの中身やアカウント番号、ARNは共有しないでください。
 
